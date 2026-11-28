@@ -333,11 +333,17 @@ def probe(store, instance, *, query_quota=True):
     return status
 
 
+# Codex CLI releases whose app-server protocol, permission profiles and OS sandbox have been validated
+# (references/v2-validation.md). Anything else keeps tasks closed rather than guessing.
+CODEX_VALIDATED = re.compile(r"\b0\.17[12]\.\d+\b")
+CODEX_VALIDATED_TEXT = "0.171.x、0.172.x"
+
+
 def codex_capabilities(version, features):
     """What this CLI can enforce natively; anything missing is refused at submission, never downgraded."""
     known = {match[1]: match[2] != "removed" for match in
              re.finditer(r"^(\S+)\s+(.*?)\s+(?:true|false)\s*$", features, re.M)}
-    supported = bool(re.search(r"\b0\.171\.\d+\b", version))
+    supported = bool(CODEX_VALIDATED.search(version))
     # Fixture and older listings may omit a row; only an explicit "removed" withdraws a feature.
     proxy = supported and known.get("network_proxy", True)
     image = supported and known.get("image_generation", True)
@@ -467,7 +473,7 @@ def codex_grants(store, instance, task, attempt, capabilities):
         read.append(str(skills))
     read.append(str(images))
     write = [str(home), str(cache), *(capabilities.get("write_dirs") or [])]
-    # No deny entries: Codex 0.171 keeps an escalated command inside the filesystem sandbox whenever
+    # No deny entries: Codex 0.171/0.172 keep an escalated command inside the filesystem sandbox whenever
     # the profile denies a path, and a sandboxed desktop application (a headless browser) cannot
     # register with the window server. Credentials stay unreadable in the sandbox because no granted
     # directory contains one (access.read_roots, access.directories); for approved, unsandboxed
@@ -483,8 +489,8 @@ def validate_platform(instance, env, directory, options, work, readonly):
     if sys.platform != "darwin":
         raise DelegateError("当前版本仅开放已验收的 macOS 执行环境")
     if instance["provider"] == "codex":
-        if not re.search(r"\b0\.171\.\d+\b", version):
-            raise DelegateError("Codex 隔离适配目前已验证 0.171.x")
+        if not CODEX_VALIDATED.search(version):
+            raise DelegateError(f"Codex 隔离适配目前已验证 {CODEX_VALIDATED_TEXT}")
         # A harmless probe checks the same named OS sandbox before any model call.
         marker = directory / "probe-private"
         marker.write_text("private", encoding="utf-8")
