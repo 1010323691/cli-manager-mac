@@ -1,6 +1,7 @@
 """Task endings and the working copies they leave: which states end a task, what is reclaimed, and when."""
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import delegate
 from cli_manager import controller
-from cli_manager.store import DelegateError
+from cli_manager.store import DelegateError, lock as store_lock
 from test_delegate import CliTest as Harness
 
 
@@ -46,8 +47,12 @@ class MeasureTest(unittest.TestCase):
             tree = Path(temp) / "cache"
             (tree / "module").mkdir(parents=True)
             (tree / "module" / "file").write_text("x")
-            (tree / "module").chmod(0o500)
-            self.addCleanup(lambda: (tree / "module").exists() and (tree / "module").chmod(0o700))
+            (tree / "sealed" / "inner").mkdir(parents=True)
+            (tree / "sealed" / "inner" / "file").write_text("x")
+            locked = (tree / "sealed" / "inner", tree / "sealed", tree / "module")
+            for folder, mode in zip(locked, (0o000, 0o000, 0o500)):
+                folder.chmod(mode)
+            self.addCleanup(lambda: [folder.chmod(0o700) for folder in reversed(locked) if folder.exists()])
             controller.remove_tree(tree)
             self.assertFalse(tree.exists())
 
@@ -319,6 +324,58 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(self.store.get("tasks", "fragile")["state"], "cancelled")
         self.assertIn("auto_cleanup_skipped", self.events("fragile"))
         self.assertIn("work", self.copies("fragile"))
+        self.finish("busy", "edit change.txt busy")
+        with patch.object(controller, "reclaim", side_effect=sqlite3.OperationalError("database is locked")):
+            controller.stop_task(self.store, "busy")
+        self.assertEqual(self.store.get("tasks", "busy")["state"], "cancelled")
+        self.assertIn("auto_cleanup_skipped", self.events("busy"))
+
+    def test_cleanup_waits_for_a_held_lock_and_still_reaches_upstream(self):
+        up = self.approve(self.finish("upper", "edit change.txt upper"))
+        lower = self.finish("lower", "require change.txt upper\nedit untouched.txt lower", "--depends-on", "upper")
+        self.cli("task", "apply", "upper", "--revision", up, "--apply")
+        low = self.approve(lower)
+        # The downstream task is locked by another command for longer than cleanup waits.
+        with store_lock(self.store.root / "locks" / "task-lower"), patch.object(controller.time, "sleep"):
+            holder = self.cli("task", "status", "lower")["state"]
+            self.assertEqual(holder, "approved")
+            with patch.dict(os.environ, {"CLI_MANAGER_STATE": str(self.store.root)}):
+                controller.settle(self.store, "lower")
+        self.assertIn("auto_cleanup_skipped", self.events("lower"))
+        self.cli("task", "apply", "lower", "--revision", low, "--apply")
+        self.assertEqual((self.copies("lower"), self.copies("upper")), ([], []))
+        # Nothing left downstream: settling it again still visits the upstream task.
+        (self.store.task_dir("upper") / "baseline.git").mkdir()
+        controller.settle(self.store, "lower")
+        self.assertEqual(self.copies("upper"), [])
+
+    def test_lock_released_in_time_lets_cleanup_proceed(self):
+        self.finish("brief", "edit change.txt brief")
+        self.env["CLI_MANAGER_AUTO_CLEANUP"] = "0"
+        self.cli("task", "cancel", "brief")
+        self.assertIn("work", self.copies("brief"))
+        held = store_lock(self.store.root / "locks" / "task-brief")
+        held.__enter__()
+        released = []
+
+        def release(_seconds):
+            if not released:
+                released.append(held.__exit__(None, None, None))
+
+        with patch.object(controller.time, "sleep", side_effect=release):
+            controller.settle(self.store, "brief")
+        self.assertEqual((len(released), self.copies("brief")), (1, []))
+
+    def test_unfinished_walk_still_reminds(self):
+        self.env["CLI_MANAGER_AUTO_CLEANUP"] = "0"
+        self.finish("pending", "edit change.txt pending")
+        partial = {"measured": time.time(), "finished_bytes": 0, "finished_tasks": 0,
+                   "unfinished_bytes": 4096, "unfinished_tasks": 1, "complete": False}
+        with patch.object(controller, "residue", return_value=partial):
+            message = controller.residue_notice(self.store, "cli")
+        self.assertIn("至少", message)
+        with patch.object(controller, "residue", return_value={**partial, "complete": True}):
+            self.assertIsNone(controller.residue_notice(self.store, "cli"))
         with self.assertRaises(DelegateError):
             controller.stop_task(self.store, "fragile")
 

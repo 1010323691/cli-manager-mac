@@ -193,6 +193,6 @@ python3 "$R" task cleanup --all-finished --confirm
 
 - 一批任务审核、应用或放弃完之后，主会话运行 `task cleanup --all-finished` 看一眼预览。自动清理开着时这里通常只剩日志；确认后加 `--confirm`。
 - 不打算应用的 `review`、`approved`、`failed` 等任务不会自己结束，逐个 `task cancel`。它们的当前尝试一直占着工作副本。
-- `task list` 和常驻的 `queue work` 结束时，如果已停止任务的工作副本合计超过 10 GB，会在标准错误输出一行提示和清理命令，标准输出的 JSON 不变。阈值用 `CLI_MANAGER_RESIDUE_WARN_GB` 调整，设为 `0` 关闭。`task list` 的统计最多花 2 秒并缓存 10 分钟，没统计完时提示里写「至少」。
+- `task list` 和常驻的 `queue work` 结束时，如果已停止任务的工作副本合计超过 10 GB，会在标准错误输出一行提示和清理命令，标准输出的 JSON 不变。阈值用 `CLI_MANAGER_RESIDUE_WARN_GB` 调整，设为 `0` 关闭。`task list` 的统计最多花 2 秒并缓存 10 分钟。时间内没走完说明文件很多，此时不论是否达到阈值都会提示，并写明数字是下限。
 
 源码对应 [入口、游标和输出](../scripts/delegate.py)、[授权与队列](../scripts/cli_manager/controller.py) 和 [额度与审批协议](../scripts/cli_manager/backend.py)。

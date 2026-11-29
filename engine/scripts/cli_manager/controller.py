@@ -8,13 +8,14 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from . import access, backend, workspace
@@ -1517,19 +1518,22 @@ def apply_task(store, name, revision, mode):
 
 
 def remove_tree(path):
-    """Delete a directory even when a tool left read-only folders in it (module caches)."""
-    def retry(function, target, _error):
-        for item in (os.path.dirname(target), target):
-            if not os.path.islink(item):
-                try:
-                    os.chmod(item, stat.S_IRWXU)
-                except OSError:
-                    pass
-        function(target)
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=retry)
-    else:
-        shutil.rmtree(path, onerror=retry)
+    """Delete a directory even when a tool left read-only or unreadable folders in it (module caches)."""
+    try:
+        shutil.rmtree(path)
+        return
+    except OSError:
+        pass
+    pending = [os.fspath(path)]
+    while pending:
+        current = pending.pop()
+        try:
+            os.chmod(current, stat.S_IRWXU)
+            with os.scandir(current) as entries:
+                pending.extend(entry.path for entry in entries if entry.is_dir(follow_symlinks=False))
+        except OSError:
+            continue
+    shutil.rmtree(path)
 
 
 def disk_usage(paths, deadline=None):
@@ -1609,43 +1613,65 @@ def settle(store, name, *, locked=False):
     """
     if not auto_cleanup_enabled():
         return
-    upstream = []
     try:
         with ExitStack() as held:
             if not locked:
-                held.enter_context(lock(store.root / "locks" / ("task-" + name), blocking=False))
-            task = store.get("tasks", name)
-            upstream = list(task.get("dependencies") or [])
-            attempts = [a for a in store.rows("attempts") if a["task"] == name]
-            if any(a["state"] in ACTIVE for a in attempts) or task["state"] in ACTIVE:
-                return
-            if task["state"] in FINISHED:
-                journal = store.task_dir(name) / "apply.json"
-                if dependants(store.rows("tasks"), name) or (
-                        task["state"] == "applied" and journal.is_file() and read(journal)["status"] != "applied"):
-                    return
-                paths = working_copies(store, attempts)
-                paths.extend(store.task_dir(name) / part for part in ("baseline.git", "integration"))
-            else:
-                keep = {task.get("attempt"), (task.get("handoff") or {}).get("source")}
-                paths = working_copies(store, [a for a in attempts if a["id"] not in keep])
-            paths = existing_directories(paths)
-            if not paths:
-                return
-            freed = 0
-            for directory in paths:
-                freed += disk_usage([directory])[0]
-                remove_tree(directory)
-            (store.root / RESIDUE_CACHE).unlink(missing_ok=True)
-            store.event(name, "auto_cleaned", state=task["state"], bytes=freed, paths=[str(path) for path in paths])
-    except (DelegateError, OSError, ValueError, KeyError) as error:
+                held.enter_context(task_lock(store, name))
+            reclaim(store, name)
+    except (DelegateError, OSError, ValueError, KeyError, sqlite3.Error) as error:
         try:
             store.event(name, "auto_cleanup_skipped", reason=str(error)[:500])
         except Exception:  # the audit note is not worth failing the caller's operation
             pass
     # Finishing a task may release the upstream tasks it was holding.
+    try:
+        upstream = list((store.get("tasks", name, required=False) or {}).get("dependencies") or [])
+    except (DelegateError, sqlite3.Error):
+        upstream = []
     for dependency in upstream:
         settle(store, dependency)
+
+
+@contextmanager
+def task_lock(store, name, patience=3.0):
+    """The task's lock, waiting briefly for a command that holds it (a preview, a status read)."""
+    deadline = time.monotonic() + patience
+    with ExitStack() as held:
+        while True:
+            try:
+                held.enter_context(lock(store.root / "locks" / ("task-" + name), blocking=False))
+                break
+            except DelegateError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.1)
+        yield
+
+
+def reclaim(store, name):
+    task = store.get("tasks", name)
+    attempts = [a for a in store.rows("attempts") if a["task"] == name]
+    if any(a["state"] in ACTIVE for a in attempts) or task["state"] in ACTIVE:
+        return
+    if task["state"] in FINISHED:
+        journal = store.task_dir(name) / "apply.json"
+        if dependants(store.rows("tasks"), name) or (
+                task["state"] == "applied" and journal.is_file() and read(journal)["status"] != "applied"):
+            return
+        paths = working_copies(store, attempts)
+        paths.extend(store.task_dir(name) / part for part in ("baseline.git", "integration"))
+    else:
+        keep = {task.get("attempt"), (task.get("handoff") or {}).get("source")}
+        paths = working_copies(store, [a for a in attempts if a["id"] not in keep])
+    paths = existing_directories(paths)
+    if not paths:
+        return
+    freed = 0
+    for directory in paths:
+        freed += disk_usage([directory])[0]
+        remove_tree(directory)
+    (store.root / RESIDUE_CACHE).unlink(missing_ok=True)
+    store.event(name, "auto_cleaned", state=task["state"], bytes=freed, paths=[str(path) for path in paths])
 
 
 def cleanup(store, name, confirmed, *, measure=True):
@@ -1792,9 +1818,10 @@ def residue_notice(store, command, *, budget=2.0, max_age=0):
     except (DelegateError, OSError):
         return None
     total = found["finished_bytes"] + found["unfinished_bytes"]
-    if total < threshold * 1024 ** 3:
+    # A walk that ran out of time has only a lower bound; that many files is itself worth a look.
+    if total < threshold * 1024 ** 3 and (found["complete"] or not total):
         return None
-    least = "" if found["complete"] else "至少 "
+    least = "" if found["complete"] else "（统计未走完）至少 "
     lines = [f"提示：已停止任务的工作副本占用 {least}{human_size(total)}"
              f"（已结束任务 {human_size(found['finished_bytes'])}，"
              f"待审核、待应用或待续跑的任务 {human_size(found['unfinished_bytes'])}）。"]
