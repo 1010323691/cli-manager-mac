@@ -145,7 +145,7 @@ python3 "$R" task cancel patch
 | `closed` | 只读审查的结论已记录，没有可应用的内容 | 结束 |
 | `cancelled` | 主会话放弃 | 结束 |
 
-- `approved` 和 `applied` 的区别：`approved` 只表示主会话认可了某个报告版本，原项目还没有任何改动，任务仍占着工作副本，下游任务可以基于它派发。`applied` 表示改动已落到原项目并留有应用日志。`approved` 之后要么应用，要么 `task cancel` 放弃。取消会把基于它的下游任务标为 `stale`。
+- `approved` 和 `applied` 的区别：`approved` 只表示主会话认可了某个报告版本，原项目还没有任何改动，任务仍占着工作副本，下游任务可以基于它派发。`applied` 表示改动已落到原项目并留有应用日志。`approved` 之后要么应用，要么 `task cancel` 放弃。取消会把基于它的未结束下游任务标为 `stale`，包括还没派发的；取消与应用、导出共用任务锁，有应用或导出正在进行时取消会被拒绝。
 - 结束状态是 `applied`、`closed`、`cancelled`（以及旧数据中的 `discarded`）。结束的任务不能再续跑、重试、交接或取消。
 - 只读审查（`--kind review`，包括验收、探测类任务）没有补丁可应用：尝试正常结束并给出有效报告时，任务直接进入 `closed`，报告就是结论，`approved` 字段记录该报告版本。结束后原会话不能再续跑：预计要在同一会话里追问的审查任务，提交时加 `--keep-open`，它会停在 `review`，可以 `request-changes` 后 `task resume`，由 `task review approve` 确认结论并进入 `closed`。提交时带了 `--verify` 的审查任务同样停在 `review`，`approve` 跑完验证后进入 `closed`。审查任务失败、缺报告或中断时不会自动结束，照常续跑、重试或取消。其他任务可以用 `--depends-on` 等待一个审查任务的结论。
 - 对未结束的任务，`task cancel` 是统一的结束动作。除 `applying` 和有未结算图像导出的任务外，任何未结束状态都能取消。
@@ -162,7 +162,7 @@ python3 "$R" task cancel patch
 
 回收的条件，全部满足才删：
 
-- 任务已结束：`applied`（应用日志状态为已完成）、`cancelled` 或 `closed`。
+- 任务已结束：`applied`（应用日志状态为已完成）、`cancelled` 或 `closed`，并且是在有自动清理的版本里结束的（任务记录带 `finished` 时间）。升级前结束的任务不会被顺带回收，用 `task cleanup` 处理。
 - 任务没有正在启动、运行或停止的尝试。取消运行中的任务时，等工作进程退出后回收。
 - 没有未结束的任务用 `--depends-on` 依赖它。下游结束时，上游一并回收。
 

@@ -423,16 +423,18 @@ def dependencies(store, task):
     return revisions
 
 
-def update_descendants(store, task_id):
+def update_descendants(store, task_id, *, final=False):
+    """Mark work built on `task_id` stale. `final`: the upstream is gone for good (cancelled), so
+    tasks that were never dispatched are stale too instead of waiting for it forever."""
     pending = {task_id}
     for task in store.rows("tasks"):
         if not pending.intersection(task["dependencies"]):
             continue
         pending.add(task["id"])
-        if task["state"] in FINISHED or not task.get("attempt"):
+        if task["state"] in FINISHED or not (task.get("attempt") or final):
             continue
-        attempt = store.get("attempts", task["attempt"])
-        if attempt["state"] in ACTIVE:
+        attempt = store.get("attempts", task["attempt"]) if task.get("attempt") else None
+        if attempt and attempt["state"] in ACTIVE:
             attempt["stop"] = "stale"
             store.put("attempts", attempt)
         task.update(state="stale", approved=None)
@@ -1095,8 +1097,20 @@ def approval_summary(attempt):
 
 
 def stop_task(store, name):
+    with ExitStack() as held:
+        # Export, apply and integration act on an approved task under its lock; so does giving it up.
+        locked = store.get("tasks", name)["state"] == "approved"
+        if locked:
+            held.enter_context(task_lock(store, name))
+        cancel(store, name, locked)
+        settle(store, name, locked=locked)
+
+
+def cancel(store, name, locked):
     with store.transaction():
         task = store.get("tasks", name)
+        if task["state"] == "approved" and not locked:
+            raise DelegateError("任务刚被批准，请重试取消")
         if task["state"] in FINISHED:
             raise DelegateError(f"任务已结束（{task['state']}），不能取消")
         if task["state"] == "applying":
@@ -1111,11 +1125,10 @@ def stop_task(store, name):
             if task["state"] == "approved":
                 # Giving up an approved, unapplied result: downstream work built on it is stale.
                 task["approved"] = None
-                update_descendants(store, name)
+                update_descendants(store, name, final=True)
             task.update(state="cancelled", finished=time.time())
             store.put("tasks", task)
         store.event(name, "cancel_requested")
-    settle(store, name)
 
 
 def requeue(store, name, *, native, note):
@@ -1613,23 +1626,28 @@ def settle(store, name, *, locked=False):
     """
     if not auto_cleanup_enabled():
         return
-    try:
-        with ExitStack() as held:
-            if not locked:
-                held.enter_context(task_lock(store, name))
-            reclaim(store, name)
-    except (DelegateError, OSError, ValueError, KeyError, sqlite3.Error) as error:
+    # Finishing a task may release the upstream tasks it was holding: visit each ancestor once.
+    pending, seen = [name], {name}
+    while pending:
+        current = pending.pop()
         try:
-            store.event(name, "auto_cleanup_skipped", reason=str(error)[:500])
-        except Exception:  # the audit note is not worth failing the caller's operation
-            pass
-    # Finishing a task may release the upstream tasks it was holding.
-    try:
-        upstream = list((store.get("tasks", name, required=False) or {}).get("dependencies") or [])
-    except (DelegateError, sqlite3.Error):
-        upstream = []
-    for dependency in upstream:
-        settle(store, dependency)
+            with ExitStack() as held:
+                if not (locked and current == name):
+                    held.enter_context(task_lock(store, current))
+                reclaim(store, current)
+        except (DelegateError, OSError, ValueError, KeyError, sqlite3.Error) as error:
+            try:
+                store.event(current, "auto_cleanup_skipped", reason=str(error)[:500])
+            except Exception:  # the audit note is not worth failing the caller's operation
+                pass
+        try:
+            upstream = (store.get("tasks", current, required=False) or {}).get("dependencies") or []
+        except (DelegateError, sqlite3.Error):
+            upstream = []
+        for dependency in upstream:
+            if dependency not in seen:
+                seen.add(dependency)
+                pending.append(dependency)
 
 
 @contextmanager
@@ -1655,7 +1673,9 @@ def reclaim(store, name):
         return
     if task["state"] in FINISHED:
         journal = store.task_dir(name) / "apply.json"
-        if dependants(store.rows("tasks"), name) or (
+        # No `finished` stamp: the task ended before automatic cleanup existed. Such tasks are
+        # left to `task cleanup`, never reclaimed in passing.
+        if not task.get("finished") or dependants(store.rows("tasks"), name) or (
                 task["state"] == "applied" and journal.is_file() and read(journal)["status"] != "applied"):
             return
         paths = working_copies(store, attempts)

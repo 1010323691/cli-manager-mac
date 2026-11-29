@@ -146,6 +146,60 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual((self.copies("lower"), self.copies("upper")), ([], []))
         self.assertTrue(self.cli("task", "cleanup", "upper", "--confirm")["eligible"])
 
+    def test_cancelling_approved_upstream_marks_undispatched_downstream_stale(self):
+        self.approve(self.finish("upper", "edit change.txt upper"))
+        self.submit("waiting", "claude1", "edit untouched.txt later", "--depends-on", "upper")
+        self.submit("further", "claude1", "edit untouched.txt last", "--depends-on", "waiting")
+        self.cli("task", "cancel", "upper")
+        self.assertEqual([self.store.get("tasks", name)["state"] for name in ("waiting", "further")], ["stale", "stale"])
+        self.launch()  # nothing is left for the queue to wait on
+        self.assertEqual(self.store.rows("attempts")[1:], [])
+        # Requesting changes is not final: an undispatched task keeps waiting for the next approval.
+        again = self.finish("again", "edit change.txt again")
+        self.submit("patient", "claude1", "edit untouched.txt patient", "--depends-on", "again")
+        self.cli("task", "review", "request-changes", "again", "--revision", again["report"], "--note", "重做")
+        self.assertEqual(self.store.get("tasks", "patient")["state"], "queued")
+
+    def test_tasks_finished_before_the_upgrade_are_left_to_manual_cleanup(self):
+        revision = self.approve(self.finish("legacy", "edit change.txt legacy"))
+        self.env["CLI_MANAGER_AUTO_CLEANUP"] = "0"
+        self.cli("task", "apply", "legacy", "--revision", revision, "--apply")
+        self.env.pop("CLI_MANAGER_AUTO_CLEANUP")
+        row = self.store.get("tasks", "legacy")
+        row.pop("finished")  # as recorded by the previous engine
+        self.store.put("tasks", row)
+        self.finish("newer", "require change.txt legacy\nedit untouched.txt newer", "--depends-on", "legacy")
+        self.cli("task", "cancel", "newer")
+        self.assertEqual(self.copies("newer"), [])
+        self.assertEqual(self.copies("legacy"), ["baseline.git", "repo.git", "tmp", "work"])
+        self.cli("task", "apply", "legacy", "--revision", revision, "--apply")
+        self.assertIn("work", self.copies("legacy"))
+        preview = self.cli("task", "cleanup", "--all-finished", "--state", "applied")
+        self.assertEqual([plan["task"] for plan in preview["tasks"]], ["legacy"])
+
+    def test_shared_ancestors_are_visited_once(self):
+        now = time.time()
+        names = [f"n{index:02d}" for index in range(20)]
+        for index, name in enumerate(names):
+            self.store.put("tasks", {"id": name, "state": "cancelled", "kind": "code", "finished": now,
+                                     "dependencies": names[max(0, index - 2):index], "attempt": None})
+        calls = []
+        with patch.object(controller, "reclaim", side_effect=lambda store, name: calls.append(name)):
+            controller.settle(self.store, names[-1])
+        self.assertEqual(sorted(calls), names)
+
+    def test_cancelling_an_approved_task_waits_for_its_lock(self):
+        self.approve(self.finish("held", "edit change.txt held"))
+        with store_lock(self.store.root / "locks" / "task-held"), patch.object(controller.time, "sleep"), \
+                patch.object(controller.time, "monotonic", side_effect=[0, 10]):
+            with self.assertRaises(DelegateError):  # an export or application in progress owns it
+                controller.stop_task(self.store, "held")
+        self.assertEqual(self.store.get("tasks", "held")["state"], "approved")
+        with self.assertRaises(DelegateError):  # approved after the caller looked: not cancelled unlocked
+            controller.cancel(self.store, "held", False)
+        controller.stop_task(self.store, "held")
+        self.assertEqual((self.store.get("tasks", "held")["state"], self.copies("held")), ("cancelled", []))
+
     def test_read_only_review_closes_with_its_report(self):
         status = self.finish("audit", "look only", "--kind", "review", state="closed")
         self.assertEqual(self.copies("audit"), [])
