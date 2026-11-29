@@ -8,21 +8,26 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from . import access, backend, workspace
 from .store import DelegateError, digest, identifier, identity, lock, write, write_json
 
 ACTIVE = {"starting", "running", "stopping"}
-FINISHED = {"applied", "cancelled", "discarded"}
+# `closed`: a read-only review whose conclusion is recorded; it has nothing to apply.
+FINISHED = {"applied", "cancelled", "discarded", "closed"}
 PROBE_TTL = 120
+# Parts of an attempt directory that only a live or resumable attempt needs. Run logs stay.
+WORKING_PARTS = ("work", "repo.git", "tmp")
+RESIDUE_CACHE = "residue.json"
 ENTRY = Path(__file__).resolve().parents[1] / "delegate.py"
 
 
@@ -406,7 +411,7 @@ def dependencies(store, task):
         if name in path:
             raise DelegateError("依赖存在循环")
         item = store.get("tasks", name)
-        if item["state"] not in {"approved", "applied"}:
+        if item["state"] not in {"approved", "applied"} and not (item["state"] == "closed" and item.get("approved")):
             raise DelegateError(f"上游任务尚未批准：{name}")
         path.add(name)
         for parent in item["dependencies"]:
@@ -418,16 +423,18 @@ def dependencies(store, task):
     return revisions
 
 
-def update_descendants(store, task_id):
+def update_descendants(store, task_id, *, final=False):
+    """Mark work built on `task_id` stale. `final`: the upstream is gone for good (cancelled), so
+    tasks that were never dispatched are stale too instead of waiting for it forever."""
     pending = {task_id}
     for task in store.rows("tasks"):
         if not pending.intersection(task["dependencies"]):
             continue
         pending.add(task["id"])
-        if task["state"] in FINISHED or not task.get("attempt"):
+        if task["state"] in FINISHED or not (task.get("attempt") or final):
             continue
-        attempt = store.get("attempts", task["attempt"])
-        if attempt["state"] in ACTIVE:
+        attempt = store.get("attempts", task["attempt"]) if task.get("attempt") else None
+        if attempt and attempt["state"] in ACTIVE:
             attempt["stop"] = "stale"
             store.put("attempts", attempt)
         task.update(state="stale", approved=None)
@@ -532,6 +539,7 @@ def stop_group(pid, sig):
 
 
 def reconcile(store):
+    settled = []
     with store.transaction():
         for attempt in store.rows("attempts"):
             if attempt["state"] not in ACTIVE:
@@ -562,6 +570,9 @@ def reconcile(store):
                 attempt.update(state="interrupted", outcome="interrupted", end=time.time())
                 store.put("attempts", attempt)
             store.event(attempt["task"], "worker_interrupted", attempt=attempt["id"])
+            settled.append(attempt["task"])
+    for name in dict.fromkeys(settled):
+        settle(store, name)
 
 
 def recover_session(attempt):
@@ -739,16 +750,22 @@ def execute(store, attempt_id, reservation):
         instance = store.get("instances", attempt["instance"])
         if attempt["state"] != "starting" or attempt.get("reservation") != reservation:
             return
-        if attempt.get("stop"):
+        stopped_early = bool(attempt.get("stop"))
+        if stopped_early:
             attempt.update(state="cancelled", end=time.time())
             store.put("attempts", attempt)
             task["state"] = attempt["stop"]
+            if task["state"] in FINISHED:
+                task["finished"] = time.time()
             store.put("tasks", task)
-            return
-        attempt.update(state="running", pid=pid, identity=identity(pid), start=time.time(), logs=None)
-        task["state"] = "running"
-        store.put("attempts", attempt)
-        store.put("tasks", task)
+        else:
+            attempt.update(state="running", pid=pid, identity=identity(pid), start=time.time(), logs=None)
+            task["state"] = "running"
+            store.put("attempts", attempt)
+            store.put("tasks", task)
+    if stopped_early:
+        settle(store, task["id"])
+        return
     directory = store.attempt_dir(attempt)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     stopped, done = threading.Event(), threading.Event()
@@ -800,6 +817,7 @@ def execute(store, attempt_id, reservation):
         if live.get("stop"):
             result["outcome"] = live["stop"]
         finish(store, task, attempt, result, prepared)
+    settle(store, task["id"])
 
 
 def run_native(store, instance, task, attempt, directory, cancel):
@@ -1038,6 +1056,14 @@ def finish(store, task, attempt, result, prepared=None):
         task.update(state=state, report=revision, review_candidate=None,
                     native_resume=bool(task.get("native_resume")) if code == "quota" else False,
                     target=task.get("target") if code == "quota" else None)
+        if state == "review" and task["kind"] == "review" and not task.get("verify") and not task.get("keep_open"):
+            # A read-only review has nothing to apply: its report is the conclusion. One with a
+            # verification command, or submitted to stay open for follow-up questions, still
+            # waits for `task review approve`.
+            task.update(state="closed", approved=revision, review_candidate=revision)
+            store.event(task["id"], "review_closed", revision=revision, automatic=True)
+        if task["state"] in FINISHED:
+            task["finished"] = time.time()
     store.put("tasks", task)
     store.event(task["id"], "attempt_finished", attempt=attempt["id"], outcome=code, report=revision)
 
@@ -1071,16 +1097,36 @@ def approval_summary(attempt):
 
 
 def stop_task(store, name):
+    with ExitStack() as held:
+        # Export, apply and integration act on an approved task under its lock; so does giving it up.
+        locked = store.get("tasks", name)["state"] == "approved"
+        if locked:
+            held.enter_context(task_lock(store, name))
+        cancel(store, name, locked)
+        settle(store, name, locked=locked)
+
+
+def cancel(store, name, locked):
     with store.transaction():
         task = store.get("tasks", name)
-        if task["state"] in FINISHED or task["state"] in {"applying", "approved"}:
-            raise DelegateError("当前状态不能取消")
+        if task["state"] == "approved" and not locked:
+            raise DelegateError("任务刚被批准，请重试取消")
+        if task["state"] in FINISHED:
+            raise DelegateError(f"任务已结束（{task['state']}），不能取消")
+        if task["state"] == "applying":
+            raise DelegateError("应用尚未结算，请先运行 task apply --recover")
+        if task.get("export_intent"):
+            raise DelegateError("请先用原路径重试未结算的图像导出")
         if task["state"] in ACTIVE:
             attempt = store.get("attempts", task["attempt"])
             attempt["stop"] = "cancelled"
             store.put("attempts", attempt)
         else:
-            task["state"] = "cancelled"
+            if task["state"] == "approved":
+                # Giving up an approved, unapplied result: downstream work built on it is stale.
+                task["approved"] = None
+                update_descendants(store, name, final=True)
+            task.update(state="cancelled", finished=time.time())
             store.put("tasks", task)
         store.event(name, "cancel_requested")
 
@@ -1341,7 +1387,7 @@ def verify_report(store, task, report):
 def review(store, name, action, revision, note):
     with lock(store.root / "locks" / ("task-" + name), blocking=False):
         task = store.get("tasks", name)
-        if task["state"] == "approved" and action == "approve":
+        if task["state"] in {"approved", "closed"} and action == "approve":
             if revision in (task.get("approved"), task.get("report")):
                 return task
             raise DelegateError("任务已审核另一个版本")
@@ -1389,7 +1435,11 @@ def review(store, name, action, revision, note):
             else:
                 task.update(state="approved", approved=verified_revision, review_candidate=verified_revision)
                 store.event(name, "review_approved", revision=verified_revision)
+                if task["kind"] == "review":
+                    task.update(state="closed", finished=time.time())
+                    store.event(name, "review_closed", revision=verified_revision, automatic=False)
             store.put("tasks", task)
+        settle(store, name, locked=True)
     return task
 
 
@@ -1411,9 +1461,10 @@ def apply_task(store, name, revision, mode):
                 revision = journal["approved"]
                 with store.transaction():
                     if task["state"] != "applied":
-                        task.update(state="applied", applied=revision)
+                        task.update(state="applied", applied=revision, finished=time.time())
                         store.put("tasks", task)
                         store.event(name, "application_reconciled", revision=revision)
+                settle(store, name, locked=True)
                 retained = workspace.read_scratch(journal)
                 return {"state": "applied", "revision": revision, "retained": str(retained) if retained else None}
             if journal["status"] in {"applying", "conflict"}:
@@ -1436,7 +1487,7 @@ def apply_task(store, name, revision, mode):
             raise DelegateError("只有已审核的准确版本可应用")
         report = review_report(store, task, revision)
         with store.transaction():
-            if any(store.get("tasks", dep)["state"] != "applied" for dep, _ in report["dependencies"]):
+            if any(store.get("tasks", dep)["state"] not in {"applied", "closed"} for dep, _ in report["dependencies"]):
                 raise DelegateError("请先按顺序应用所有依赖任务")
             if list(dependencies(store, task).items()) != [tuple(pair) for pair in report["dependencies"]]:
                 raise DelegateError("依赖版本已变化")
@@ -1472,17 +1523,181 @@ def apply_task(store, name, revision, mode):
                     store.put("tasks", task)
             raise
         with store.transaction():
-            task.update(state="applied", applied=revision)
+            task.update(state="applied", applied=revision, finished=time.time())
             store.put("tasks", task)
             store.event(name, "applied", revision=revision, paths=report["paths"])
+        settle(store, name, locked=True)
         return {**preview, "state": "applied", "retained": str(retained) if retained else None}
 
 
-def cleanup(store, name, confirmed):
+def remove_tree(path):
+    """Delete a directory even when a tool left read-only or unreadable folders in it (module caches)."""
+    try:
+        shutil.rmtree(path)
+        return
+    except OSError:
+        pass
+    pending = [os.fspath(path)]
+    while pending:
+        current = pending.pop()
+        try:
+            os.chmod(current, stat.S_IRWXU)
+            with os.scandir(current) as entries:
+                pending.extend(entry.path for entry in entries if entry.is_dir(follow_symlinks=False))
+        except OSError:
+            continue
+    shutil.rmtree(path)
+
+
+def disk_usage(paths, deadline=None):
+    """Bytes allocated to `paths`, the way `du` counts them, and whether the walk completed.
+
+    APFS clones are counted in full although they share storage with their source, so deleting
+    them may return less free space than this figure.
+    """
+    total, seen, pending = 0, set(), [os.fspath(path) for path in paths]
+    while pending:
+        if deadline is not None and time.monotonic() > deadline:
+            return total, False
+        current = pending.pop()
+        try:
+            info = os.lstat(current)
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(current) as entries:
+                    pending.extend(entry.path for entry in entries)
+            elif info.st_nlink > 1:
+                if (info.st_dev, info.st_ino) in seen:
+                    continue
+                seen.add((info.st_dev, info.st_ino))
+        except OSError:
+            continue
+        total += info.st_blocks * 512
+    return total, True
+
+
+def human_size(count):
+    for unit in ("B", "KB", "MB", "GB"):
+        if count < 1024:
+            break
+        count /= 1024
+    else:
+        unit = "TB"
+    return f"{count:.0f} {unit}" if unit == "B" else f"{count:.1f} {unit}"
+
+
+def auto_cleanup_enabled():
+    return os.environ.get("CLI_MANAGER_AUTO_CLEANUP", "1").strip().casefold() not in {"0", "false", "off", "no"}
+
+
+def working_copies(store, attempts):
+    paths = []
+    for attempt in attempts:
+        try:
+            directory = store.attempt_dir(attempt)
+        except DelegateError:
+            continue
+        paths.extend(directory / part for part in WORKING_PARTS)
+    return paths
+
+
+def existing_directories(paths):
+    return list(dict.fromkeys(path for path in paths if path.is_dir() and not path.is_symlink()))
+
+
+def dependants(tasks, name):
+    return [other["id"] for other in tasks if other["state"] not in FINISHED and name in other["dependencies"]]
+
+
+def finished_at(task, attempts):
+    """When the task ended: recorded since automatic cleanup, else its last attempt, else submission."""
+    ends = [a["end"] for a in attempts if a["task"] == task["id"] and isinstance(a.get("end"), (int, float))]
+    return task.get("finished") or max(ends, default=None) or task.get("created")
+
+
+def settle(store, name, *, locked=False):
+    """Reclaim working copies nothing can use any more. Never raises: cleanup is best effort.
+
+    A finished task (applied, cancelled, closed) loses the working copies of all its attempts,
+    its baseline and its integration worktrees, once no attempt is active and no unfinished task
+    depends on it. An unfinished task keeps its current attempt (resume, retry, handoff, review,
+    apply all read it) and the source of a pending handoff; only attempts it has superseded go.
+    Reports, patches, checkpoints, run logs, the apply journal and the originals retained by an
+    application are never touched here.
+    """
+    if not auto_cleanup_enabled():
+        return
+    # Finishing a task may release the upstream tasks it was holding: visit each ancestor once.
+    pending, seen = [name], {name}
+    while pending:
+        current = pending.pop()
+        try:
+            with ExitStack() as held:
+                if not (locked and current == name):
+                    held.enter_context(task_lock(store, current))
+                reclaim(store, current)
+        except (DelegateError, OSError, ValueError, KeyError, sqlite3.Error) as error:
+            try:
+                store.event(current, "auto_cleanup_skipped", reason=str(error)[:500])
+            except Exception:  # the audit note is not worth failing the caller's operation
+                pass
+        try:
+            upstream = (store.get("tasks", current, required=False) or {}).get("dependencies") or []
+        except (DelegateError, sqlite3.Error):
+            upstream = []
+        for dependency in upstream:
+            if dependency not in seen:
+                seen.add(dependency)
+                pending.append(dependency)
+
+
+@contextmanager
+def task_lock(store, name, patience=3.0):
+    """The task's lock, waiting briefly for a command that holds it (a preview, a status read)."""
+    deadline = time.monotonic() + patience
+    with ExitStack() as held:
+        while True:
+            try:
+                held.enter_context(lock(store.root / "locks" / ("task-" + name), blocking=False))
+                break
+            except DelegateError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.1)
+        yield
+
+
+def reclaim(store, name):
+    task = store.get("tasks", name)
+    attempts = [a for a in store.rows("attempts") if a["task"] == name]
+    if any(a["state"] in ACTIVE for a in attempts) or task["state"] in ACTIVE:
+        return
+    if task["state"] in FINISHED:
+        journal = store.task_dir(name) / "apply.json"
+        # No `finished` stamp: the task ended before automatic cleanup existed. Such tasks are
+        # left to `task cleanup`, never reclaimed in passing.
+        if not task.get("finished") or dependants(store.rows("tasks"), name) or (
+                task["state"] == "applied" and journal.is_file() and read(journal)["status"] != "applied"):
+            return
+        paths = working_copies(store, attempts)
+        paths.extend(store.task_dir(name) / part for part in ("baseline.git", "integration"))
+    else:
+        keep = {task.get("attempt"), (task.get("handoff") or {}).get("source")}
+        paths = working_copies(store, [a for a in attempts if a["id"] not in keep])
+    paths = existing_directories(paths)
+    if not paths:
+        return
+    freed = 0
+    for directory in paths:
+        freed += disk_usage([directory])[0]
+        remove_tree(directory)
+    (store.root / RESIDUE_CACHE).unlink(missing_ok=True)
+    store.event(name, "auto_cleaned", state=task["state"], bytes=freed, paths=[str(path) for path in paths])
+
+
+def cleanup(store, name, confirmed, *, measure=True):
     with lock(store.root / "locks" / ("task-" + name), blocking=False):
         task = store.get("tasks", name)
-        refs = [other["id"] for other in store.rows("tasks") if other["state"] not in FINISHED
-                and name in other["dependencies"]]
+        refs = dependants(store.rows("tasks"), name)
         all_attempts = store.rows("attempts")
         attempts = [a for a in all_attempts if a["task"] == name]
         paths = [store.attempt_dir(a) for a in attempts]
@@ -1500,7 +1715,7 @@ def cleanup(store, name, confirmed):
                     disposable = clip / session
                     if not clip.is_symlink() and disposable.resolve().is_relative_to(clip):
                         paths.append(disposable)
-        paths = list(dict.fromkeys(path for path in paths if path.is_dir() and not path.is_symlink()))
+        paths = existing_directories(paths)
         journal_path = store.task_dir(name) / "apply.json"
         journal = read(journal_path) if journal_path.is_file() and task["state"] == "applied" else {}
         application_staging = None
@@ -1511,21 +1726,130 @@ def cleanup(store, name, confirmed):
                 workspace.cleanup_application(journal, inspect_only=True)
         except (OSError, DelegateError) as error:
             conflicts.append(str(error))
-        plan = {"task": name, "paths": [str(path) for path in paths] + ([str(application_staging)] if application_staging else []),
+        listed = paths + ([application_staging] if application_staging else [])
+        plan = {"task": name, "state": task["state"], "paths": [str(path) for path in listed],
                 "application_staging": str(application_staging) if application_staging else None, "conflicts": conflicts,
                 "dependencies": refs, "eligible": task["state"] in FINISHED and not refs
                 and not any(a["state"] in ACTIVE for a in attempts) and not conflicts}
+        if measure or confirmed:
+            plan["bytes"] = disk_usage(listed)[0]
+            plan["size"] = human_size(plan["bytes"])
         if confirmed:
             if not plan["eligible"]:
                 if conflicts:
                     raise DelegateError("；".join(conflicts))
-                raise DelegateError("任务尚未结束或仍被依赖")
+                if task["state"] not in FINISHED:
+                    raise DelegateError(f"任务尚未结束（当前状态 {task['state']}）：应用它，或用 task cancel 放弃后再清理")
+                raise DelegateError("任务仍有活动尝试，或仍被未结束的任务依赖：" + "、".join(refs))
             if application_staging:
                 workspace.cleanup_application(journal)
             for directory in paths:
-                shutil.rmtree(directory)
-            store.event(name, "cleaned_up")
+                remove_tree(directory)
+            (store.root / RESIDUE_CACHE).unlink(missing_ok=True)
+            plan["freed_bytes"] = plan["bytes"]
+            store.event(name, "cleaned_up", bytes=plan["bytes"])
         return plan
+
+
+def cleanup_finished(store, *, states=(), older_than=None, confirmed=False):
+    """Preview, or with `confirmed` perform, the cleanup of every finished task that matches."""
+    unknown = sorted(set(states) - FINISHED)
+    if unknown:
+        raise DelegateError("批量清理只处理已结束的任务（" + "、".join(sorted(FINISHED)) + "）；"
+                            + "、".join(unknown) + " 状态的任务先应用或用 task cancel 结束")
+    now, attempts = time.time(), store.rows("attempts")
+    plans, skipped = [], []
+    for task in store.rows("tasks"):
+        if task["state"] not in FINISHED or (states and task["state"] not in states):
+            continue
+        ended = finished_at(task, attempts)
+        if older_than is not None and (ended is None or now - ended < older_than):
+            continue
+        try:
+            plan = cleanup(store, task["id"], False, measure=not confirmed)
+            if plan["eligible"] and plan["paths"] and confirmed:
+                plan = cleanup(store, task["id"], True)
+        except (DelegateError, OSError) as error:
+            skipped.append({"task": task["id"], "state": task["state"], "reason": str(error)})
+            continue
+        if not plan["eligible"]:
+            reason = ("；".join(plan["conflicts"]) if plan["conflicts"] else
+                      "仍被未结束的任务依赖：" + "、".join(plan["dependencies"]) if plan["dependencies"] else "仍有活动尝试")
+            skipped.append({"task": task["id"], "state": task["state"], "reason": reason})
+        elif plan["paths"]:
+            plans.append({**plan, "finished": ended})
+    total = sum(plan["bytes"] for plan in plans)
+    result = {"confirmed": confirmed, "tasks": plans, "skipped": skipped,
+              "paths": [path for plan in plans for path in plan["paths"]], "bytes": total, "size": human_size(total)}
+    if confirmed:
+        result["freed_bytes"] = sum(plan["freed_bytes"] for plan in plans)
+    else:
+        result["next"] = "确认无误后加 --confirm 执行删除"
+    return result
+
+
+def residue(store, *, budget=2.0, max_age=0):
+    """Space held by tasks with no active attempt, split by whether the task has finished.
+
+    The walk stops at `budget` seconds (`complete` is then false and the figures are lower
+    bounds). A result younger than `max_age` seconds is reused.
+    """
+    cache = store.root / RESIDUE_CACHE
+    try:
+        cached = read(cache)
+        if max_age and time.time() - cached["measured"] < max_age:
+            return cached
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    deadline = time.monotonic() + budget
+    attempts = store.rows("attempts")
+    result = {"measured": time.time(), "finished_bytes": 0, "finished_tasks": 0,
+              "unfinished_bytes": 0, "unfinished_tasks": 0, "complete": True}
+    for task in store.rows("tasks"):
+        own = [a for a in attempts if a["task"] == task["id"]]
+        if task["state"] in ACTIVE or any(a["state"] in ACTIVE for a in own):
+            continue
+        paths = working_copies(store, own)
+        paths.extend(store.task_dir(task["id"]) / part for part in ("baseline.git", "integration"))
+        size, complete = disk_usage(existing_directories(paths), deadline)
+        group = "finished" if task["state"] in FINISHED else "unfinished"
+        result[group + "_bytes"] += size
+        result[group + "_tasks"] += bool(size)
+        if not complete:
+            result["complete"] = False
+            break
+    try:
+        write_json(cache, result)
+    except OSError:
+        pass
+    return result
+
+
+def residue_notice(store, command, *, budget=2.0, max_age=0):
+    """A one-line reminder when stopped tasks hold more than the threshold, else None."""
+    try:
+        threshold = float(os.environ.get("CLI_MANAGER_RESIDUE_WARN_GB", "10"))
+    except ValueError:
+        threshold = 10.0
+    if threshold <= 0:
+        return None
+    try:
+        found = residue(store, budget=budget, max_age=max_age)
+    except (DelegateError, OSError):
+        return None
+    total = found["finished_bytes"] + found["unfinished_bytes"]
+    # A walk that ran out of time has only a lower bound; that many files is itself worth a look.
+    if total < threshold * 1024 ** 3 and (found["complete"] or not total):
+        return None
+    least = "" if found["complete"] else "（统计未走完）至少 "
+    lines = [f"提示：已停止任务的工作副本占用 {least}{human_size(total)}"
+             f"（已结束任务 {human_size(found['finished_bytes'])}，"
+             f"待审核、待应用或待续跑的任务 {human_size(found['unfinished_bytes'])}）。"]
+    if found["finished_bytes"]:
+        lines.append(f"预览并清理已结束任务：{command} task cleanup --all-finished（确认后加 --confirm）。")
+    if found["unfinished_bytes"]:
+        lines.append(f"不再需要的未结束任务先用 {command} task cancel <任务> 结束，工作副本随即回收。")
+    return "".join(lines)
 
 
 def export_identity(path):
@@ -1592,9 +1916,10 @@ def export_image(store, name, revision, output):
                 raise DelegateError("图像导出后校验失败")
         with store.transaction():
             task.pop("export_intent", None)
-            task.update(state="applied", applied=revision, export=str(output))
+            task.update(state="applied", applied=revision, export=str(output), finished=time.time())
             store.put("tasks", task)
             store.event(name, "image_exported", sha256=asset["sha256"])
+        settle(store, name, locked=True)
         return goal
 
 

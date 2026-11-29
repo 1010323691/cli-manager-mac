@@ -8,7 +8,7 @@
 - 非 Git 项目建立隔离副本，排除常见依赖、缓存、工具配置和凭据路径。非 Git 副本上限 300 MiB，复制时单个普通文件上限 64 MiB。基线和应用限制见源码。Git 基线中的子模块和受保护路径会被拒绝。快照读写拒绝硬链接和越界符号链接。
 - 上游任务审核通过后，下游按依赖拓扑顺序叠加已批准补丁，并记录版本。变更已完整存在于基线时跳过该补丁。上游退回或重新生成集成稿会使受影响的下游尝试过期。最终应用要求报告中所有上游变更已应用，版本一致。
 - Codex 的 `smart`、`open` 和 `full` 档会把原项目中被忽略的内容克隆进工作树，并允许子代理读写 `--write-dir`。这些路径以及子代理在工作树里留下的被忽略产物（截图、日志、`quick*.json`）不进任务快照、检查点、补丁和 `task apply`。需要交付的文件应放在受版本控制的路径，或由主会话从 `--write-dir` 自行取用。
-- `--kind review` 以只读任务环境执行，结束时若检查到工作树变化，任务记为失败。代码任务也在独立工作树中运行，结果以实际差异为准。
+- `--kind review` 以只读任务环境执行，结束时若检查到工作树变化，任务记为失败。正常结束并给出有效报告时任务直接进入 `closed`，不需要 `approve` 或 `apply`。代码任务也在独立工作树中运行，结果以实际差异为准。
 - 任务工作树所在卷把两种拼写解析为同一路径时，仅改变大小写或 Unicode 规范化形式的改名会阻止生成可批准的检查点。
 
 ## 审核报告与运行验证
@@ -19,7 +19,7 @@ python3 "$R" task review approve patch --revision "$REPORT_REVISION"
 ```
 
 1. `task status` 返回尝试和 `report_path`、`summary_path`、`patch_path`。核对报告中子代理自述、变更路径、检查点提交、依赖版本、验证结果及实际补丁。报告的 `capabilities` 是这次尝试实际生效的档位、网络和读写目录，`approvals` 按顺序列出本次尝试所有运行（含续跑前）的每条越界请求：命令、路径、网络目标、结果，以及由谁决定（`planner` 主会话、`floor` 安全底线、`repeat` 重复请求、`smart` 智能档按例行请求自动批准、`auto` full 档自动批准、`timeout` 到期）。代码任务里用自带生图产生的图片列在 `artifacts`（`kind` 为 `generated_image`），`path` 是控制器保存的副本，`copies` 是子代理放在工作树改动路径或 `--write-dir` 里的同内容文件。取当前报告文件的完整 `revision` 作为审核参数。
-2. `approve` 验证报告和补丁摘要，再运行提交时指定的 `--verify`。验证用临时副本和本机 Codex 沙箱，与任务的能力档位无关：它始终禁网，副本里没有被忽略的内容，依赖 `node_modules` 的检查应由子代理在任务中运行并写入报告。控制器优先使用已登记的第一个 Codex 实例所配置的 CLI，否则从 `PATH` 查找。验证环境使用临时主目录。返回结果的 `approved` 才是应用或生图导出所用的摘要。即使未配置验证，报告也会加入 `not_configured` 后生成审核版本。
+2. `approve` 验证报告和补丁摘要，再运行提交时指定的 `--verify`。验证用临时副本和本机 Codex 沙箱，与任务的能力档位无关：它始终禁网，副本里没有被忽略的内容，依赖 `node_modules` 的检查应由子代理在任务中运行并写入报告。控制器优先使用已登记的第一个 Codex 实例所配置的 CLI，否则从 `PATH` 查找。验证环境使用临时主目录。返回结果的 `approved` 才是应用或生图导出所用的摘要。`approved` 状态只表示审核通过，原项目尚未改动；不打算应用时用 `task cancel` 放弃。即使未配置验证，报告也会加入 `not_configured` 后生成审核版本。
 3. 验证失败时查看 `review_candidate` 和最新报告的 `verification`，任务不会进入已批准状态。命令退出成功只表示这次审核操作返回了结果，仍需检查 `state` 与 `approved`。缺少有效结构化报告时先补齐。选择退回修改时，指定当前报告版本和 `--note`，再用 [续跑或重试](handoff.md#续跑重试和等待额度) 继续。
 
 ```bash
@@ -57,6 +57,8 @@ python3 "$R" task cleanup patch
 python3 "$R" task cleanup patch --confirm
 ```
 
-先查看 `eligible`、`paths` 和 `dependencies`。任务已结束、没有活动尝试且无其他未结束任务依赖时，可确认清理。清理回收工作目录、基线、集成目录或参考图等列出的资源，保留报告、补丁和审计记录。应用后保留的原文件会列在 `application_staging`。清理核对文件身份、内容、权限、ACL 和扩展属性。恢复也会识别已发布文件的权限或属性变化，发现冲突时保留文件。
+任务结束（`applied`、`closed`、`cancelled`）时，控制器已自动回收工作树、尝试仓库和基线，规则与关闭开关见 [任务状态与清理](scheduling.md#任务状态与清理)。`task cleanup` 用来删掉剩下的部分，批量入口是 `task cleanup --all-finished`。
+
+先查看 `eligible`、`paths`、`bytes` 和 `dependencies`。任务已结束、没有活动尝试且无其他未结束任务依赖时，可确认清理。`review`、`approved` 等未结束的任务先应用或 `task cancel`。清理回收整个尝试目录（含运行日志）、基线、集成目录或参考图等列出的资源，保留报告、补丁和审计记录。应用后保留的原文件会列在 `application_staging`。清理核对文件身份、内容、权限、ACL 和扩展属性。恢复也会识别已发布文件的权限或属性变化，发现冲突时保留文件。
 
 源码对应 [报告、审核与应用命令](../scripts/delegate.py)、[验证与审核](../scripts/cli_manager/controller.py) 和 [基线、冲突检测、回滚](../scripts/cli_manager/workspace.py)。

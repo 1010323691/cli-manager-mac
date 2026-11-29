@@ -118,6 +118,19 @@ SwiftTerm 固定于 MIT 许可的 v1.17.0，许可证随应用打包。当前使
 
 本机故障的对照实验、启动链路及缓存验证见 [状态查询审计](docs/status-probe-audit.md)。
 
+## 变更说明
+
+### 任务残留与清理（2026-11）
+
+- 任务结束后自动回收工作副本。`applied`、`cancelled` 和新增的 `closed` 状态会删除各尝试的工作树、尝试仓库、临时目录和任务基线，保留简报、报告、补丁、检查点、运行日志和应用日志。仍在运行、仍被未结束任务依赖、待续跑或待应用的任务不受影响。`CLI_MANAGER_AUTO_CLEANUP=0` 关闭。
+- `approved` 可以用 `task cancel` 放弃，不再卡死。`approved` 表示审核通过但尚未写入原项目，`applied` 表示已写入。
+- 只读审查任务（`--kind review`）正常结束后直接进入 `closed`，不再停在 `review`；要在原会话追问的审查任务提交时加 `--keep-open`。桌面应用显示为「已结束」。
+- 新增 `task cleanup --all-finished`，先预览路径和合计体积，加 `--confirm` 才删除，支持 `--state` 和 `--older-than`。
+- `task list` 和 `queue work` 在已停止任务的工作副本超过 10 GB 时给出提示（`CLI_MANAGER_RESIDUE_WARN_GB` 调整）。
+- 文档补充：`queue work --parallel` 是全局上限；宿主按进程树停止队列时会带走运行中的尝试。
+
+状态表、保留规则和主会话的清理职责见 [任务状态与清理](engine/references/scheduling.md#任务状态与清理)。升级前已经结束的任务不会被追溯清理，运行一次 `task cleanup --all-finished` 处理。
+
 ## 验证
 
 ~~~sh

@@ -35,7 +35,7 @@ python3 "$R" instance delete codex1 --confirm
 | `state.sqlite3` | 实例、任务、尝试和审计事件 |
 | `instances/<实例>/cli/` | 原生配置与会话目录。Claude 使用 `CLAUDE_CONFIG_DIR`，Codex 使用 `CODEX_HOME` 并选择文件凭据存储 |
 | `instances/<实例>/home/`、`cache/`、`tmp/` | 实例独立的主目录、缓存和实例级临时文件 |
-| `instances/<实例>/attempts/<尝试>/` | 尝试的工作目录、日志和临时文件 |
+| `instances/<实例>/attempts/<尝试>/` | 尝试的工作目录（`work`、`repo.git`、`tmp`）和运行日志（`runs/`）。任务结束后工作目录自动回收，日志保留，见 [任务状态与清理](scheduling.md#任务状态与清理) |
 | `tasks/<任务>/` | 简报、补丁、审核报告、交接资料和产物 |
 
 执行环境只从宿主继承工具启动所需的环境变量。凭据留在原生存储中。实例隔离、账户绑定和登录代次与能力档位无关：开放档只改变子代理命令能读到的目录、网络和 `HOME`，CLI 的登录始终在该实例的 `cli/` 目录，子代理读不到它，也读不到其他实例的目录和状态库。向用户汇报时用实例名、登录状态和任务 ID 即可。
