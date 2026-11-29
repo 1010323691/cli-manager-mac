@@ -29,9 +29,13 @@ python3 "$R" queue work --parallel 4
 | `--image` | `on`（默认）或 `off`。代码任务里 Codex 自带的生图工具是否可用。`sandbox` 档关闭 |
 | `--parallel` | 当前任务可使用的实例并发额度。要明确允许多路集中到同一实例时，在每路提交指定并发数，同时在队列设置足够的总槽位 |
 | `--timeout`、`--approval-timeout` | 单位秒，必须为正整数。默认执行超时 3600 秒，单个审批 1800 秒。等待有效的待批请求时暂停执行计时 |
+| `--keep-open` | 只用于 `--kind review`。审查正常结束后停在 `review` 而不是直接结束，见 [任务状态与清理](#任务状态与清理) |
 | `--verify`、`--verify-timeout` | 主会话批准时在隔离副本中执行的验证命令及超时，默认 900 秒。验证需要本机 Codex 沙箱 |
 
 队列进程由主会话启动。可以后台运行，随后用另一个终端或工具调用监控。每个状态目录同一时间只有一个队列进程。`queue work --once` 扫描并派发一轮后退出，已启动的尝试继续执行。常驻模式持续处理排队中或等待额度的任务，当两者及活动尝试都为空时退出。
+
+- `queue work --parallel` 是整个队列的并发上限，默认 4。它不随实例数量增加：登记了 8 个空闲实例时，默认仍然最多同时跑 4 个尝试，其余任务排队。大批量派工按「想同时跑的任务数」显式给 `--parallel`，每个实例自身的上限另见 [并发与选路](#并发与选路)。
+- 尝试进程各自在独立会话里运行，`queue work` 正常退出或被 `Ctrl-C` 打断不会带走它们。但宿主按进程树回收后台任务时（例如 Claude Code 的后台命令被停止、终端窗口被关闭），正在运行的尝试会一起被杀，任务随后记为 `interrupted`。长批次用 `nohup`、`tmux` 或独立终端启动队列；需要停止队列时发 `SIGINT` 或 `SIGTERM`，不要让宿主强杀整棵进程树。被带走的任务按 [续跑与交接](handoff.md) 续跑或重试。
 
 ## 能力档位
 
@@ -100,7 +104,7 @@ python3 "$R" ledger patch
 
 ## 并发与选路
 
-队列默认全局并发为 4，单实例设置默认 2。对带 `--parallel N` 的任务，实例上限取实例设置与该任务并发数中的较大值，全局槽位仍由队列设置。调度器按账户归并同供应商的实例负载与额度，只采用探测身份与绑定账户一致的额度观测。
+队列默认全局并发为 4（`queue work --parallel`），单实例设置默认 2。全局上限先于实例上限生效：实例有空位而全局槽位已满时，任务继续排队。对带 `--parallel N` 的任务，实例上限取实例设置与该任务并发数中的较大值，全局槽位仍由队列设置。调度器按账户归并同供应商的实例负载与额度，只采用探测身份与绑定账户一致的额度观测。
 
 选路先检查实例名单、登录代次、模型、任务能力、槽位和服务限额。可用候选先按是否有新鲜额度窗口排序，再依次看账户负载、实例负载、最大窗口占用率和实例名。探测与任务收尾共用按工作区账户键保存的额度记录。窗口与服务端禁用标志分别按测量时间更新，迟到的旧值和未知值不覆盖已知测量。一般窗口和禁用标志的新鲜期为 120 秒；有明确重置时间的满额窗口持续阻止派发，直到重置或更新的窗口测量解除满额。额度未知时，同账户已有活动任务便暂停增加并发，除非该任务明确给了大于 1 的 `--parallel`。
 
@@ -122,6 +126,73 @@ python3 "$R" task cancel patch
 - `task watch` 默认最多等 10 秒。出现待批请求、新事件或任务走出运行/等待状态时可以提前返回。用返回的 `since` 作下一次游标，避免反复读取旧事件。轮询时同时检查 `task.state` 和 `task.pending`。
 - 审批先读取真实请求，判断用户是否已授权。工具请求使用 `allow` 或 `deny`，提问用 `answer` 或拒绝。答案要覆盖每个问题，键可用问题 ID 或原文，值是字符串或非空字符串数组。Claude 的问题没有 ID 时用原文。凭据请走原生终端登录。
 - Claude 的工具批准受工作目录和沙箱范围约束。Codex 的越界请求（`kind` 为 `command`、`file_change` 或 `permissions`）在 `open` 档全部交主会话，在 `smart` 档只有非例行的交主会话（带 `smart_review`）：`allow` 批准这一次，`allow --always` 让本会话同类请求放行，`deny --message` 拒绝并把理由告诉子代理。请求的 `floor` 为 `irreversible` 时 `session_allow` 是 `false`，只能逐条批准。`sandbox` 档的扩权请求由控制器拒绝。模型提问在各档位都经主会话。过期或已处理的请求无法重复批复。取消正在运行的任务会先请求停止，之后轮询状态确认完成。
-- 任务进入 `review` 后读取报告和实际差异。`needs_report` 需要补齐有效结构化报告。`failed`、`auth`、`timed_out` 或 `interrupted` 可从 `task status` 的尝试与报告中诊断，再选择 [续跑或重试](handoff.md)。
+- 取消对 `approved` 也有效，用于放弃已批准但不打算应用的成果。状态含义和结束后的清理见 [任务状态与清理](#任务状态与清理)。
+- 任务进入 `review` 后读取报告和实际差异。只读审查任务正常结束时直接进入 `closed`。`needs_report` 需要补齐有效结构化报告。`failed`、`auth`、`timed_out` 或 `interrupted` 可从 `task status` 的尝试与报告中诊断，再选择 [续跑或重试](handoff.md)。
+
+## 任务状态与清理
+
+### 状态
+
+| 状态 | 含义 | 下一步 |
+|---|---|---|
+| `queued`、`waiting_quota` | 等待派发或等待额度 | 队列派发；可 `task cancel` |
+| `starting`、`running`、`stopping` | 有活动尝试 | `task watch`、`task decide`；`task cancel` 先请求停止 |
+| `review` | 尝试正常结束，等主会话审核 | `task review approve` 或 `request-changes`；不要了就 `task cancel` |
+| `needs_report`、`failed`、`auth`、`timed_out`、`interrupted`、`changes_requested`、`stale` | 尝试已停止，任务未结束 | [续跑、重试或交接](handoff.md)；不要了就 `task cancel` |
+| `approved` | 审核通过，补丁**尚未**写入原项目 | `task apply`（图像用 `task export`）；放弃就 `task cancel` |
+| `applying` | 应用写到一半 | `task apply --recover` |
+| `applied` | 补丁**已经**写入原项目（图像已导出） | 结束 |
+| `closed` | 只读审查的结论已记录，没有可应用的内容 | 结束 |
+| `cancelled` | 主会话放弃 | 结束 |
+
+- `approved` 和 `applied` 的区别：`approved` 只表示主会话认可了某个报告版本，原项目还没有任何改动，任务仍占着工作副本，下游任务可以基于它派发。`applied` 表示改动已落到原项目并留有应用日志。`approved` 之后要么应用，要么 `task cancel` 放弃。取消会把基于它的下游任务标为 `stale`。
+- 结束状态是 `applied`、`closed`、`cancelled`（以及旧数据中的 `discarded`）。结束的任务不能再续跑、重试、交接或取消。
+- 只读审查（`--kind review`，包括验收、探测类任务）没有补丁可应用：尝试正常结束并给出有效报告时，任务直接进入 `closed`，报告就是结论，`approved` 字段记录该报告版本。结束后原会话不能再续跑：预计要在同一会话里追问的审查任务，提交时加 `--keep-open`，它会停在 `review`，可以 `request-changes` 后 `task resume`，由 `task review approve` 确认结论并进入 `closed`。提交时带了 `--verify` 的审查任务同样停在 `review`，`approve` 跑完验证后进入 `closed`。审查任务失败、缺报告或中断时不会自动结束，照常续跑、重试或取消。其他任务可以用 `--depends-on` 等待一个审查任务的结论。
+- 对未结束的任务，`task cancel` 是统一的结束动作。除 `applying` 和有未结算图像导出的任务外，任何未结束状态都能取消。
+
+### 自动清理
+
+任务进入结束状态后，控制器立刻回收它的工作副本，不需要再运行 `task cleanup`。
+
+| 删除 | 保留 |
+|---|---|
+| 每个尝试的 `work`（工作树，含克隆进来的被忽略内容）、`repo.git`、`tmp` | `tasks/<任务>/` 下的简报、报告（`reports/`）、补丁与检查点（`checkpoints/`）、交接资料、参考图、应用日志 `apply.json` |
+| `tasks/<任务>/baseline.git`、`integration/` | 每个尝试的运行日志和审批记录（`runs/`）、状态库里的任务、尝试和事件 |
+| | 应用时替换下来的原文件（`task apply` 返回的 `retained`），只由 `task cleanup` 核对后删除 |
+
+回收的条件，全部满足才删：
+
+- 任务已结束：`applied`（应用日志状态为已完成）、`cancelled` 或 `closed`。
+- 任务没有正在启动、运行或停止的尝试。取消运行中的任务时，等工作进程退出后回收。
+- 没有未结束的任务用 `--depends-on` 依赖它。下游结束时，上游一并回收。
+
+未结束的任务按下面的规则保留：
+
+- 当前尝试完整保留，包括失败、超时、中断、撞限（待原生续跑）和待审核、已批准待应用的尝试。续跑、重试、交接、审核验证和应用都读它。
+- 交接任务还保留作为交接源的那次尝试。
+- 同一任务里被更新尝试取代的旧尝试，在新尝试收尾时回收工作副本，日志保留。不按「最近 N 个」保留：能被命令用到的只有当前尝试和交接源。
+
+设置环境变量 `CLI_MANAGER_AUTO_CLEANUP=0`（或 `false`、`off`、`no`）关闭自动清理，之后只有 `task cleanup` 会删除。队列进程和主会话的命令都要带上这个变量：尝试收尾时的回收发生在队列派出的进程里。自动清理是尽力而为，删除失败不会让取消或应用失败，只记审计事件 `auto_cleanup_skipped`；成功记 `auto_cleaned`，带路径和体积。
+
+### 手动和批量清理
+
+```bash
+python3 "$R" task cleanup patch                      # 预览单个任务
+python3 "$R" task cleanup patch --confirm
+python3 "$R" task cleanup --all-finished             # 预览全部已结束任务
+python3 "$R" task cleanup --all-finished --state cancelled --older-than 7d
+python3 "$R" task cleanup --all-finished --confirm
+```
+
+- `task cleanup` 比自动清理删得更彻底：整个尝试目录（含日志）、基线、集成目录、参考图，以及核对无误的应用暂存。报告、补丁和审计记录保留。细节见 [审核与应用](review-and-apply.md#清理)。
+- 不加 `--confirm` 只预览：`paths` 是将删除的路径，`bytes` 与 `size` 是合计体积，`tasks` 逐个列出，`skipped` 列出不能清理的任务和原因（仍被依赖、应用暂存有冲突等）。加 `--confirm` 后返回的 `freed_bytes` 是实际删除的体积。
+- `--state` 可重复，只接受结束状态。`--older-than` 接受 `30m`、`12h`、`7d` 或秒数，按任务结束时间筛选。未结束的任务不会被批量清理，先应用或 `task cancel`。
+- 体积按文件占用的块统计，与 `du` 一致。被忽略内容是 APFS 克隆，和原项目共享存储，但每份克隆都按完整大小计入，所以删除后磁盘实际多出的可用空间可能明显小于这个数字。
+
+### 主会话的清理职责
+
+- 一批任务审核、应用或放弃完之后，主会话运行 `task cleanup --all-finished` 看一眼预览。自动清理开着时这里通常只剩日志；确认后加 `--confirm`。
+- 不打算应用的 `review`、`approved`、`failed` 等任务不会自己结束，逐个 `task cancel`。它们的当前尝试一直占着工作副本。
+- `task list` 和常驻的 `queue work` 结束时，如果已停止任务的工作副本合计超过 10 GB，会在标准错误输出一行提示和清理命令，标准输出的 JSON 不变。阈值用 `CLI_MANAGER_RESIDUE_WARN_GB` 调整，设为 `0` 关闭。`task list` 的统计最多花 2 秒并缓存 10 分钟，没统计完时提示里写「至少」。
 
 源码对应 [入口、游标和输出](../scripts/delegate.py)、[授权与队列](../scripts/cli_manager/controller.py) 和 [额度与审批协议](../scripts/cli_manager/backend.py)。

@@ -79,8 +79,9 @@ class OwnershipTest(unittest.TestCase):
         return self.call(*command, "task", *arguments, code=code)
 
     def submit(self, name, receipt=None):
+        # Kept open: these reviews are resumed in their original session after they report.
         arguments = ("task", "submit", "--id", name, "--project", self.project, "--instance", "local",
-                     "--kind", "review", "--prompt", "approve scoped fixture read")
+                     "--kind", "review", "--keep-open", "--prompt", "approve scoped fixture read")
         if receipt:
             return self.planner(receipt, *arguments[1:])
         return self.call(*arguments)

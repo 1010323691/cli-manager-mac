@@ -25,6 +25,22 @@ def path(value):
     return Path(value).expanduser().resolve()
 
 
+def duration(value):
+    """Seconds, or a number with a unit: 30m, 12h, 7d."""
+    import re
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", value.strip().lower())
+    if not match:
+        raise argparse.ArgumentTypeError("时长写作数字加单位，例如 30m、12h、7d，或直接写秒数")
+    return float(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+
+
+def notice(store, **options):
+    """Remind the planner on stderr; stdout stays the command's JSON."""
+    message = ctl.residue_notice(store, f'python3 "{Path(__file__).resolve()}"', **options)
+    if message:
+        print(f"cli-manager: {message}", file=sys.stderr, flush=True)
+
+
 def absolute(value):
     if not os.path.isabs(os.path.expanduser(value)):
         raise argparse.ArgumentTypeError("需要绝对路径")
@@ -75,6 +91,10 @@ def submit(store, a):
                              "write_dirs": [str(item) for item in a.write_dir],
                              "image": {"on": True, "off": False, None: None}[a.image],
                              "confirm_full": a.confirm_full}}
+    if a.keep_open:
+        if a.kind != "review":
+            raise DelegateError("--keep-open 只用于 --kind review")
+        spec["keep_open"] = True  # absent otherwise: batch manifests from before this option stay stable
     if a.batch_dir:
         if a.kind != "image":
             raise DelegateError("提示词目录批量提交仅用于 image")
@@ -190,6 +210,8 @@ def parse(argv=None):
     add.add_argument("--write-dir", type=absolute, action="append", default=[], help="追加可写目录（绝对路径），可重复")
     add.add_argument("--image", choices=("on", "off"), help="Codex 自带生图，默认 on；sandbox 档关闭")
     add.add_argument("--confirm-full", action="store_true")
+    add.add_argument("--keep-open", action="store_true",
+                     help="只读审查正常结束后停在 review，便于在原会话追问；结论由 task review approve 确认")
     add.add_argument("--verify")
     add.add_argument("--verify-timeout", type=positive, default=900)
     tasks.add_parser("list")
@@ -232,7 +254,12 @@ def parse(argv=None):
     modes = apply.add_mutually_exclusive_group(required=True)
     for mode in ("check", "apply", "recover", "integrate", "record-integration"):
         modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
-    add_id(tasks, "cleanup").add_argument("--confirm", action="store_true")
+    clean = tasks.add_parser("cleanup")
+    clean.add_argument("id", nargs="?", type=identifier)
+    clean.add_argument("--all-finished", action="store_true", help="所有已结束（applied、cancelled、closed、discarded）的任务")
+    clean.add_argument("--state", action="append", default=[], help="配合 --all-finished：只处理这些结束状态，可重复")
+    clean.add_argument("--older-than", type=duration, help="配合 --all-finished：只处理结束时间早于此时长的任务，如 7d、12h")
+    clean.add_argument("--confirm", action="store_true", help="不加时只预览路径与体积")
     export = add_id(tasks, "export")
     export.add_argument("--revision", required=True)
     export.add_argument("--output", type=Path, required=True)
@@ -281,12 +308,15 @@ def run(store, a):
                 if not a.id or a.id == attempt["task"]]
     if group == "queue":
         ctl.dispatch(store, parallel=a.parallel, once=a.once)
+        if not a.once:
+            notice(store, budget=5.0)
         return None
     if group == "image-sheet":
         return image_sheet(store, a)
     if action == "submit":
         return submit(store, a)
     if action == "list":
+        notice(store, budget=2.0, max_age=600)
         return store.rows("tasks")
     if action == "status":
         return task_status(store, a.id)
@@ -316,6 +346,12 @@ def run(store, a):
             return ctl.integrate(store, a.id, a.revision, record=a.mode == "record-integration")
         return ctl.apply_task(store, a.id, a.revision, a.mode)
     if action == "cleanup":
+        if a.all_finished == bool(a.id):
+            raise DelegateError("请给出任务 ID，或用 --all-finished 处理全部已结束任务")
+        if a.all_finished:
+            return ctl.cleanup_finished(store, states=a.state, older_than=a.older_than, confirmed=a.confirm)
+        if a.state or a.older_than is not None:
+            raise DelegateError("--state 和 --older-than 只配合 --all-finished 使用")
         return ctl.cleanup(store, a.id, a.confirm)
     if action == "export":
         return ctl.export_image(store, a.id, a.revision, a.output)

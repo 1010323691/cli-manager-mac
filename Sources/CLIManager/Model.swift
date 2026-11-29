@@ -293,6 +293,7 @@ struct BadgeData {
         case "applied": BadgeData("已交付", "checkmark.circle.fill", .green)
         case "applying": BadgeData("应用中", "arrow.down.circle", .blue)
         case "cancelled", "discarded": BadgeData("已停止", "stop.circle", .secondary)
+        case "closed": BadgeData("已结束", "checkmark.circle", .secondary)
         case "interrupted": BadgeData("已中断", "exclamationmark.circle", .orange)
         case "failed": BadgeData("失败", "xmark.circle", .red)
         case "auth": BadgeData("需要认证", "person.crop.circle.badge.exclamationmark", .orange)
