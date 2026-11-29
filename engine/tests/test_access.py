@@ -306,8 +306,13 @@ class PolicyTest(unittest.TestCase):
                                             "network_proxy experimental false\n")
         self.assertEqual(report["missing"], [])
         removed = backend.codex_capabilities("codex-cli 0.171.2", "network_proxy removed false\n")
+        # Validated releases only: 0.172.x opens like 0.171.x, the next minor stays closed.
+        self.assertEqual(backend.codex_capabilities("codex-cli 0.172.0", "")["missing"], [])
+        for unvalidated in ("codex-cli 0.173.0", "codex-cli 0.170.9", "codex-cli 1.172.0"):
+            with self.subTest(version=unvalidated):
+                self.assertIn("access.smart", backend.codex_capabilities(unvalidated, "")["missing"])
         self.assertEqual(removed["missing"], ["network.allow_domain", "network.loopback"])
-        self.assertIn("access.open", backend.codex_capabilities("codex-cli 0.172.0", "")["missing"])
+        self.assertIn("access.open", backend.codex_capabilities("codex-cli 0.173.0", "")["missing"])
         needs = backend.required_capabilities(access.normalize(self.store, {"allow_domains": ["a.example"]}))
         self.assertIn("network.allow_domain", needs)
         self.assertIn("approvals", needs)

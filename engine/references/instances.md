@@ -1,6 +1,6 @@
 # 实例管理
 
-需要 Python 3.11+、Git，以及拟使用的 Claude Code 或 Codex CLI。当前执行入口的版本门槛是 macOS、Claude Code 2.1.329、Codex 0.171.x。版本或平台升级的验收项见 [原生协议验证记录](v2-validation.md)。命令中的 `$R` 为 `scripts/delegate.py` 的绝对路径。
+需要 Python 3.11+、Git，以及拟使用的 Claude Code 或 Codex CLI。当前执行入口的版本门槛是 macOS、Claude Code 2.1.329、Codex 0.171.x 与 0.172.x。版本或平台升级的验收项见 [原生协议验证记录](v2-validation.md)。命令中的 `$R` 为 `scripts/delegate.py` 的绝对路径。
 
 ## 创建、查询和切换
 
