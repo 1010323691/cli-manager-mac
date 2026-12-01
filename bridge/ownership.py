@@ -86,10 +86,14 @@ def assigned_owner(task):
     return None
 
 
-def require_owner(task, owner):
+def is_owner(task, owner):
     assigned = assigned_owner(task or {})
-    if (assigned is None or assigned["session"] != owner["session"]
-            or not hmac.compare_digest(assigned["seal"], owner["seal"])):
+    return (assigned is not None and assigned["session"] == owner["session"]
+            and hmac.compare_digest(assigned["seal"], owner["seal"]))
+
+
+def require_owner(task, owner):
+    if not is_owner(task, owner):
         raise DelegateError(WRONG_OWNER)
 
 
@@ -110,6 +114,15 @@ def checked_request(store, task, request_id, expected):
 
 
 def add_request_refs(store, response):
+    if isinstance(response, dict) and "reason" in response and isinstance(response.get("pending"), list):
+        for entry in response["pending"]:
+            task = store.get("tasks", entry["task_id"])
+            attempt_id = task.get("attempt")
+            current = store.get("attempts", attempt_id) if attempt_id else None
+            if current and current.get("logs") and current.get("reservation"):
+                for item in entry.get("requests", []):
+                    item["request_ref"] = request_ref(task, current, item["id"])
+        return response
     task = response.get("task", response)
     for item in task.get("pending", []):
         attempt = next((a for a in task.get("attempts", []) if a["id"] == task.get("attempt")), None)
@@ -157,7 +170,7 @@ def parse_planner(argv, legacy_parser):
     parser = argparse.ArgumentParser(prog="cli-manager planner", allow_abbrev=False)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--request-ref")
-    parser.add_argument("command", choices=("open", "close", "task"))
+    parser.add_argument("command", choices=("open", "close", "task", "queue"))
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args(argv)
     if options.command == "open":
@@ -170,6 +183,15 @@ def parse_planner(argv, legacy_parser):
         if options.arguments or options.request_ref:
             parser.error("close 仅接受 --receipt")
         return options, None
+    if options.command == "queue":
+        args = legacy_parser(["queue", *options.arguments])
+        if args.command_1 != "watch":
+            parser.error("规划会话的 queue 子命令仅支持 watch")
+        if options.request_ref:
+            parser.error("--request-ref 仅用于 decide")
+        if args.wait > 600:
+            parser.error("单次 planner queue watch 最长等待 600 秒")
+        return options, args
     args = legacy_parser(["task", *options.arguments])
     if args.command_1 not in {"submit", "watch", "status", "decide", "retry", "resume"}:
         parser.error("规划会话支持 submit、watch、status、decide、retry 和 resume")

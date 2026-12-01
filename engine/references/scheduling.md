@@ -115,7 +115,9 @@ python3 "$R" ledger patch
 ```bash
 python3 "$R" task list
 python3 "$R" task status patch
-python3 "$R" task watch patch --wait 10 --since 0
+python3 "$R" queue watch --wait 300                      # 监听全部活动/排队任务，出 pending 或收敛即返回
+python3 "$R" queue watch --wait 300 --task a --task b    # 只监听指定批次任务
+python3 "$R" task watch patch --wait 10 --since 0        # 单任务细查事件流
 python3 "$R" task decide patch "$REQUEST_ID" allow
 python3 "$R" task decide patch "$REQUEST_ID" allow --always
 python3 "$R" task decide patch "$REQUEST_ID" deny --message '超出任务授权'
@@ -123,8 +125,12 @@ python3 "$R" task decide patch "$REQUEST_ID" answer --answers '{"question_id":"�
 python3 "$R" task cancel patch
 ```
 
-- `task watch` 默认最多等 10 秒。出现待批请求、新事件或任务走出运行/等待状态时可以提前返回。用返回的 `since` 作下一次游标，避免反复读取旧事件。轮询时同时检查 `task.state` 和 `task.pending`。
-- 审批先读取真实请求，判断用户是否已授权。工具请求使用 `allow` 或 `deny`，提问用 `answer` 或拒绝。答案要覆盖每个问题，键可用问题 ID 或原文，值是字符串或非空字符串数组。Claude 的问题没有 ID 时用原文。凭据请走原生终端登录。
+- **主会话监控闭环**：后台启动 `queue work` 后，不要高频轮询空转，也不要直接结束回合把待批请求晾着。立即运行 `queue watch --wait 300`（在支持后台命令完成唤醒的宿主里作为后台任务挂起），它监听所有活动/排队任务（或 `--task` 指定的任务），一旦任一任务出现待批请求（`reason: "pending"`）或走出运行/排队态（`reason: "settled"`）就立刻返回 JSON；没有活动任务时立刻返回 `reason: "idle"`；无事发生到时返回 `reason: "timeout"`。主会话被唤醒后，先按 `pending` 列表逐条完成 `task decide`，处理 `settled` 任务，只要 `active` 仍非空就再次挂上 `queue watch` 直到本批任务全部收敛。`task watch` 用于单个任务的事件流细查，默认最多等 10 秒，用返回的 `since` 作下一次游标。
+- **自主审批原则（默认不暴露给用户）**：待批请求原则上由主会话对照任务简报与安全底线直接裁决，不把常规权限请求或实现细节提问转嫁给用户：
+  - **直接放行**：读取完整命令、工作目录、路径、网络目标与 `smart_review` 原因，确认属于任务简报目标或实现/验证所需的常规操作（如安装项目依赖、访问相关文档/包源、读写已授权工作目录、回答子代理的实现细节提问）时直接 `allow` 或 `answer`；同类重复请求可加 `--always` 让本会话自动放行。
+  - **直接拒绝**：明显超出任务简报范围、非必要的越界操作，直接 `deny --message` 说明原因并引导子代理改用安全做法。
+  - **升级请示用户**：仅当请求触发不可逆底线（`floor: "irreversible"`，如 `git push`、发布、部署、删除工作树外文件），或明显超出用户原始目标/授权边界且主会话无法代为拍板时，才暂停并向用户请示。
+- 答案要覆盖每个问题，键可用问题 ID 或原文，值是字符串或非空字符串数组。Claude 的问题没有 ID 时用原文。凭据请走原生终端登录。
 - Claude 的工具批准受工作目录和沙箱范围约束。Codex 的越界请求（`kind` 为 `command`、`file_change` 或 `permissions`）在 `open` 档全部交主会话，在 `smart` 档只有非例行的交主会话（带 `smart_review`）：`allow` 批准这一次，`allow --always` 让本会话同类请求放行，`deny --message` 拒绝并把理由告诉子代理。请求的 `floor` 为 `irreversible` 时 `session_allow` 是 `false`，只能逐条批准。`sandbox` 档的扩权请求由控制器拒绝。模型提问在各档位都经主会话。过期或已处理的请求无法重复批复。取消正在运行的任务会先请求停止，之后轮询状态确认完成。
 - 取消对 `approved` 也有效，用于放弃已批准但不打算应用的成果。状态含义和结束后的清理见 [任务状态与清理](#任务状态与清理)。
 - 任务进入 `review` 后读取报告和实际差异。只读审查任务正常结束时直接进入 `closed`。`needs_report` 需要补齐有效结构化报告。`failed`、`auth`、`timed_out` 或 `interrupted` 可从 `task status` 的尝试与报告中诊断，再选择 [续跑或重试](handoff.md)。
