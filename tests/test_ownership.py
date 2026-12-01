@@ -225,3 +225,71 @@ class OwnershipTest(unittest.TestCase):
         self.assertFalse((directory / "approvals/001.decision.json").exists())
         self.assertEqual(cache, self.call("desktop", "inspect-decisions")["entries"])
         self.assertNotIn("decision", json.dumps(self.call("desktop", "snapshot")))
+
+    def test_queue_watch_returns_pending_and_settled_with_owner_isolation(self):
+        idle = self.call("planner", "--receipt", self.primary, "queue", "watch", "--wait", 1)
+        self.assertEqual(idle, {"reason": "idle", "pending": [], "settled": [], "active": []})
+
+        self.submit("q-live", self.primary)
+        self.start("q-live")
+        # Submit q-other after dispatch so it stays queued while q-live runs.
+        self.submit("q-other", self.other)
+        # Wait until both fixture requests are pending, then verify planner queue watch sees them with request_ref.
+        self.pending("q-live")
+
+        watched = self.call("planner", "--receipt", self.primary, "queue", "watch", "--wait", 5)
+        self.assertEqual(watched["reason"], "pending")
+        self.assertNotIn("decision_owner", json.dumps(watched))
+        self.assertEqual([entry["task_id"] for entry in watched["pending"]], ["q-live"])
+        by_kind = {item["kind"]: item for item in watched["pending"][0]["requests"]}
+        self.assertEqual(set(by_kind), {"question", "permission"})
+        self.assertTrue(all(item.get("request_ref") for item in by_kind.values()))
+        self.assertEqual([row["id"] for row in watched["active"]], ["q-live"])
+
+        # Another planner cannot see q-live or target it explicitly.
+        other_view = self.call("planner", "--receipt", self.other, "queue", "watch", "--wait", 1)
+        self.assertEqual(other_view["reason"], "timeout")
+        self.assertEqual(other_view["pending"], [])
+        self.assertEqual([row["id"] for row in other_view["active"]], ["q-other"])
+        denied = self.call("planner", "--receipt", self.other, "queue", "watch", "--task", "q-live", "--wait", 1, code=2)
+        self.assertIn("不属于", denied["error"])
+
+        # Non-planner manager call must redact pending requests.
+        public_view = self.call("queue", "watch", "--wait", 1)
+        self.assertEqual(public_view["pending"], [])
+        self.assertNotIn("fixture planner question", json.dumps(public_view))
+
+        # Decide using request_ref returned by queue watch, then watch for settled.
+        self.decide("q-live", by_kind["question"], self.primary)
+        self.decide("q-live", by_kind["permission"], self.primary)
+        settled = self.call("planner", "--receipt", self.primary, "queue", "watch", "--wait", 10, "--task", "q-live")
+        self.assertEqual(settled["reason"], "settled")
+        self.assertEqual([row["id"] for row in settled["settled"]], ["q-live"])
+        self.assertEqual(settled["settled"][0]["state"], "review")
+        self.live.discard("q-live")
+
+    def test_direct_delegate_queue_watch_idle_pending_and_settled(self):
+        delegate = LEGACY / "scripts/delegate.py"
+
+        def run_delegate(*arguments):
+            result = subprocess.run([sys.executable, str(delegate), *map(str, arguments)],
+                                    env=self.env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, (arguments, result.stdout, result.stderr))
+            return json.loads(result.stdout)
+
+        self.assertEqual(run_delegate("queue", "watch", "--wait", 1),
+                         {"reason": "idle", "pending": [], "settled": [], "active": []})
+
+        self.submit("direct-q")
+        self.synthetic_pending("direct-q", {"kind": "command", "command": "npm install"})
+        watched = run_delegate("queue", "watch", "--wait", 2)
+        self.assertEqual(watched["reason"], "pending")
+        self.assertEqual(watched["pending"][0]["task_id"], "direct-q")
+        self.assertEqual(watched["pending"][0]["requests"][0]["command"], "npm install")
+
+        row = self.store.get("tasks", "direct-q")
+        self.store.put("tasks", {**row, "state": "review"})
+        settled = run_delegate("queue", "watch", "--wait", 2, "--task", "direct-q")
+        self.assertEqual(settled["reason"], "settled")
+        self.assertEqual(settled["settled"][0]["id"], "direct-q")
+        self.assertEqual(settled["settled"][0]["state"], "review")

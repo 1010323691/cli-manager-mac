@@ -77,7 +77,7 @@ open ".build/CLI Manager.app"
 - 每八秒读取本地状态并检查是否有新的调用事件、已到点的重置或待查询的账户。不满 100% 的窗口保存提供方报告的重置时间。额度查询未返回新读数时，重置重试逐步退避。一次轮询间隔内已经结束的短调用会合并为退出后的查询。读取本地状态只加载本机快照。
 - 侧栏选择决定主窗口显示哪个实例的终端。顶边摘要显示有活动的托管任务。为任务选路时，智能体仍通过 `task submit --instance <实例>` 指定用户授权的实例。提供方查询不能区分主动外部退出与认证过期时，曾绑定账户的实例显示「登录失效」。
 - 登录和切换在 Terminal.app 中进行，由提供方的真实 CLI 打开授权流程。应用只从临时回执读取退出码。账户代次改变后，之前绑定到旧代次的任务需重新指定。运行中的实例及仍被任务或账户引用的实例按 CLI 的规则保护。
-- 默认使用当前 CLI 的 `~/.cli-delegate-v2`。可用 `CLI_MANAGER_STATE` 指定隔离目录，或用 `CLI_MANAGER_PYTHON` 指定 Python 的绝对路径。默认搜索 `~/.local/bin`、Homebrew 和系统 PATH。应用源码在 `Sources/`，Python 适配层在 `bridge/`。引擎源码在 `engine/`。打包时复制其中的运行时和参考文档，应用和桌面配套 Skill 使用同一个包内 CLI。包内引擎检查现有状态库的结构和版本，遇到不匹配时停止账户、任务和实例写入。修改引擎后需要核对状态库契约并重新打包。Codex 任务默认运行在开放档，档位、审批和安全底线见 [任务与额度调度](engine/references/scheduling.md#能力档位)。
+- 默认使用当前 CLI 的 `~/.cli-delegate-v2`。可用 `CLI_MANAGER_STATE` 指定隔离目录，或用 `CLI_MANAGER_PYTHON` 指定 Python 的绝对路径。默认搜索 `~/.local/bin`、Homebrew 和系统 PATH。应用源码在 `Sources/`，Python 适配层在 `bridge/`。引擎源码在 `engine/`。打包时复制其中的运行时和参考文档，应用和桌面配套 Skill 使用同一个包内 CLI。包内引擎检查现有状态库的结构和版本，遇到不匹配时停止账户、任务和实例写入。修改引擎后需要核对状态库契约并重新打包。Codex 任务默认运行在智能档（`smart`），档位、审批和安全底线见 [任务与额度调度](engine/references/scheduling.md#能力档位)。
 
 ## 委托任务的决策归属
 
@@ -88,12 +88,12 @@ open ".build/CLI Manager.app"
 "$M" planner --receipt "$RECEIPT" task submit --id review-1 --project "$PROJECT" \
     --kind review --instance "$INSTANCE" --brief "$BRIEF"
 "$M" queue work --once
-"$M" planner --receipt "$RECEIPT" task watch review-1 --since 0
+"$M" planner --receipt "$RECEIPT" queue watch --wait 300
 "$M" planner --receipt "$RECEIPT" --request-ref "$REF" task decide review-1 "$REQUEST_ID" \
     answer --answers '{"question_id":"答案"}'
 ~~~
 
-`$M` 指已安装 Skill 中 `scripts/manager` 的绝对路径。`watch` 返回的 `request_ref` 绑定当前执行，续跑后须重新读取，旧引用不能处理新请求。权限请求仍可用 `allow` 或 `deny`，并由原 CLI 校验。普通桌面轮询、顶栏和菜单栏不分发委托请求。
+`$M` 指已安装 Skill 中 `scripts/manager` 的绝对路径。`queue watch`（监听当前规划会话的全部活动任务，单任务细查可用 `task watch review-1 --since 0`）返回的 `request_ref` 绑定当前执行，续跑后须重新读取，旧引用不能处理新请求。权限请求仍可用 `allow` 或 `deny`，并由原 CLI 校验。普通桌面轮询、顶栏和菜单栏不分发委托请求。
 
 规划会话离线时保留原归属，请求遵循提供方已有的等待与超时逻辑。`planner --receipt "$RECEIPT" close` 撤销凭证且不转移任务。旧任务或普通 `task submit` 创建的任务缺少可验证的规划者归属，新版 Skill 入口不会答复它们。原 CLI 安装保留其独立管理权限。归属守卫保护新的 Skill 与桌面入口，旧 CLI 或具备同一 macOS 用户完整状态目录权限的程序仍位于本地信任边界内。
 

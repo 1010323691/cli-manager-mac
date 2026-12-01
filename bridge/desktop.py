@@ -707,6 +707,18 @@ def planner(argv):
         if options.command == "close":
             options.receipt.expanduser().absolute().unlink()
             return {"session": owner["session"], "closed": True}
+        if args.command == "queue" and args.command_1 == "watch":
+            store = EngineStore()
+            try:
+                for name in dict.fromkeys(args.tasks):
+                    ownership.require_owner(store.get("tasks", name), owner)
+                result = delegate.queue_watch(
+                    store, args, task_filter=lambda row: ownership.is_owner(row, owner)
+                )
+                result = ownership.add_request_refs(store, result)
+                return ownership.public(result, planner=True)
+            finally:
+                store.db.close()
         store = PlannerStore(owner, args)
         try:
             if args.command_1 != "submit":

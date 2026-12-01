@@ -108,16 +108,62 @@ def submit(store, a):
     return ctl.submit(store, spec, note, a.reference)
 
 
+WAITING_STATES = ctl.ACTIVE | {"queued", "waiting_quota"}
+
+
 def watch(store, a):
     deadline = time.monotonic() + a.wait
     cursor = a.since
     while True:
         task = task_status(store, a.id)
         events = store.events(a.id, cursor)
-        if task["pending"] or events or task["state"] not in ctl.ACTIVE | {"queued", "waiting_quota"}:
+        if task["pending"] or events or task["state"] not in WAITING_STATES:
             return {"task": task, "events": events, "since": events[-1]["seq"] if events else cursor}
         if time.monotonic() >= deadline:
             return {"task": task, "events": [], "since": cursor}
+        time.sleep(.25)
+
+
+def queue_watch(store, a, *, task_filter=None):
+    deadline = time.monotonic() + a.wait
+    explicit = list(dict.fromkeys(a.tasks))
+    for name in explicit:
+        store.get("tasks", name)
+    tracked = list(explicit)
+    while True:
+        if not explicit:
+            for row in store.rows("tasks"):
+                if (task_filter is None or task_filter(row)) and row["state"] in WAITING_STATES:
+                    if row["id"] not in tracked:
+                        tracked.append(row["id"])
+            if not tracked:
+                return {"reason": "idle", "pending": [], "settled": [], "active": []}
+        pending_items = []
+        settled = []
+        active = []
+        for name in list(tracked):
+            try:
+                task = task_status(store, name)
+            except DelegateError:
+                if explicit:
+                    raise
+                tracked.remove(name)
+                continue
+            if task["pending"]:
+                pending_items.append({"task_id": task["id"], "state": task["state"], "requests": task["pending"]})
+            if task["state"] in WAITING_STATES:
+                active.append({"id": task["id"], "state": task["state"], "pending_count": len(task["pending"])})
+            else:
+                settled.append({"id": task["id"], "state": task["state"],
+                                "report_path": task["report_path"],
+                                "patch_path": task["patch_path"],
+                                "summary_path": task["summary_path"]})
+        if pending_items:
+            return {"reason": "pending", "pending": pending_items, "settled": settled, "active": active}
+        if settled:
+            return {"reason": "settled", "pending": [], "settled": settled, "active": active}
+        if time.monotonic() >= deadline:
+            return {"reason": "timeout", "pending": [], "settled": [], "active": active}
         time.sleep(.25)
 
 
@@ -180,6 +226,10 @@ def parse(argv=None):
     work = queue.add_parser("work")
     work.add_argument("--parallel", type=positive, default=4)
     work.add_argument("--once", action="store_true", help="扫描并派发一轮后退出")
+    qwatch = queue.add_parser("watch", help="等待任意活动任务出现待批请求或走出运行/排队态")
+    qwatch.add_argument("--wait", type=positive, default=300)
+    qwatch.add_argument("--task", dest="tasks", type=identifier, action="append", default=[],
+                        help="只关注这些任务 ID，可重复；省略时关注全部活动/排队任务")
     tasks = commands(root.add_parser("task"), 1)
     add = tasks.add_parser("submit")
     add.add_argument("--id", type=identifier)
@@ -307,6 +357,8 @@ def run(store, a):
         return [{key: attempt.get(key) for key in keys} for attempt in store.rows("attempts")
                 if not a.id or a.id == attempt["task"]]
     if group == "queue":
+        if action == "watch":
+            return queue_watch(store, a)
         ctl.dispatch(store, parallel=a.parallel, once=a.once)
         if not a.once:
             notice(store, budget=5.0)
