@@ -28,7 +28,7 @@ python3 "$R" instance delete codex1 --confirm
 
 ## 本地状态
 
-默认目录为 `~/.cli-manager`。运行 `delegate.py state migrate` 可迁移旧目录，并保留指向新目录的兼容软链接。设置 `CLI_MANAGER_STATE` 可指定目录，其优先级高于旧变量 `CLI_DELEGATE_V2_STATE`。状态目录需由当前用户拥有，权限设为 `0700`。
+默认目录为 `~/.cli-manager`。设置 `CLI_MANAGER_STATE` 可指定目录。状态目录需由当前用户拥有，权限设为 `0700`。
 
 | 位置 | 内容 |
 |---|---|

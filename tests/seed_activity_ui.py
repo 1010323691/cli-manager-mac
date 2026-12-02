@@ -71,7 +71,6 @@ def main():
         try:
             state = setup(root, worker.pid)
             env = {**os.environ, "CLI_MANAGER_STATE": str(state)}
-            env.pop("CLI_DELEGATE_V2_STATE", None)
             env.pop("CLI_MANAGER_BRIDGE", None)
             command = ["/usr/bin/open", "-n", "-a", str(bundle), "--env", f"CLI_MANAGER_STATE={state}",
                        "--env", f"CLI_MANAGER_PYTHON={sys.executable}", "--args", "--manage"]

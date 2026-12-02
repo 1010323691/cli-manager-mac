@@ -337,16 +337,12 @@ final class Dashboard: ObservableObject {
 
     init() {
         let environment = ProcessInfo.processInfo.environment
-        let state = [environment["CLI_MANAGER_STATE"], environment["CLI_DELEGATE_V2_STATE"]].compactMap { $0 }.first { !$0.isEmpty }
+        let state = environment["CLI_MANAGER_STATE"].flatMap { $0.isEmpty ? nil : $0 }
         preferences = state == nil ? .standard : nil
         selection = preferences?.string(forKey: "selectedInstance")
         terminalDirectories = preferences?.dictionary(forKey: "userTerminalDirectories") as? [String: String] ?? [:]
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let current = home.appendingPathComponent(".cli-manager").path
-        let legacy = home.appendingPathComponent(".cli-delegate-v2").path
-        let useLegacy = !FileManager.default.fileExists(atPath: current) && FileManager.default.fileExists(atPath: legacy)
         let path = state.map { ($0 as NSString).expandingTildeInPath }
-            ?? (useLegacy ? legacy : current)
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cli-manager").path
         stateDirectory = URL(fileURLWithPath: path, isDirectory: true)
     }
 

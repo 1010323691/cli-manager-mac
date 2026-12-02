@@ -75,7 +75,7 @@ struct Runtime: Sendable {
 
     func userTerminalLaunch(_ instance: InstanceRecord, directory: URL) -> ForegroundLaunch {
         let keys = ["PATH", "LANG", "LANGUAGE", "LC_CTYPE", "LC_ALL", "TZ",
-                    "CLI_MANAGER_STATE", "CLI_DELEGATE_V2_STATE", "CLI_DELEGATE_DEPTH"]
+                    "CLI_MANAGER_STATE", "CLI_DELEGATE_DEPTH"]
         let exports = keys.compactMap { key in environment[key].map { "\(key)=\($0)" } }
         return ForegroundLaunch(executable: python.path,
                                 arguments: ["-I", "-B", bridge.path, "terminal", instance.id,
@@ -101,7 +101,7 @@ struct Runtime: Sendable {
         }
         try Data().write(to: awaiting, options: .withoutOverwriting)
 
-        let keys = ["PATH", "CLI_MANAGER_STATE", "CLI_DELEGATE_V2_STATE"]
+        let keys = ["PATH", "CLI_MANAGER_STATE"]
         let exports = keys.map { key in
             environment[key].map { "export \(key)=\(Self.quote($0))" } ?? "unset \(key)"
         }.joined(separator: "\n")

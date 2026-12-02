@@ -28,7 +28,7 @@ private final class ApplicationController: NSObject, NSApplicationDelegate {
     }
     private var preferences: UserDefaults? {
         let environment = ProcessInfo.processInfo.environment
-        return (environment["CLI_MANAGER_STATE"] ?? environment["CLI_DELEGATE_V2_STATE"]) == nil ? .standard : nil
+        return environment["CLI_MANAGER_STATE"] == nil ? .standard : nil
     }
     private var edgeEnabled: Bool {
         get { dashboard.edgeEnabled }

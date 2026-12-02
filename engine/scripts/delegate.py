@@ -246,8 +246,6 @@ def add_id(parser, name):
 def parse(argv=None):
     parser = argparse.ArgumentParser(prog="cli-manager", description=__doc__, allow_abbrev=False)
     root = commands(parser)
-    state = commands(root.add_parser("state"), 1)
-    state.add_parser("migrate").add_argument("--dry-run", action="store_true")
     instances = commands(root.add_parser("instance"), 1)
     create = add_id(instances, "create")
     create.add_argument("--backend", dest="provider", required=True, choices=("claude", "codex"))
@@ -509,10 +507,6 @@ def main(argv=None):
     try:
         if os.environ.get("CLI_DELEGATE_DEPTH") not in (None, "", "0"):
             raise DelegateError("受管子代理不能再次调用调度器")
-        if args.command == "state":
-            from cli_manager.migration import migrate
-            emit(migrate(args.dry_run))
-            return 0
         store = Store()
         try:
             result = run(store, args)
