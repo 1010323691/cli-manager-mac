@@ -237,6 +237,12 @@ class CliTest(unittest.TestCase):
                 workspace.materialize_lfs(repo, work, self.project, attempt["base"])
         self.assertIs(raised.exception, denied)
         self.assertEqual(replace.call_args.args[1], target)
+        full = OSError(errno.ENOSPC, "no space left on device")
+        with patch.object(workspace, "clone", return_value=False), \
+                patch.object(workspace.shutil, "copyfile", side_effect=full):
+            with self.assertRaises(OSError) as raised:
+                workspace.materialize_lfs(repo, work, self.project, attempt["base"])
+        self.assertIs(raised.exception, full)
         for checkout_available in (True, False):
             with self.subTest(checkout_available=checkout_available):
                 checkout = self.project / "model.glb"

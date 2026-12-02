@@ -428,6 +428,8 @@ def materialize_lfs(repo, work, original, commit):
                     try:
                         shutil.copyfile(source, staged, follow_symlinks=False)
                     except OSError:
+                        if source.is_file():  # source still readable: the write side failed, so report it
+                            raise
                         continue
                 if staged.is_symlink():
                     continue

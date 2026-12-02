@@ -114,6 +114,9 @@ time.sleep(10)
         for child in ("npm test -- electron.test.js", "pnpm exec vitest chrome.spec.ts", "npx vitest run electron.test.js"):
             self.assertEqual(heavy.wrapped(f"{heavy.ENTRY} --class test t -- {child}"), child, child)
         self.assertIsNone(heavy.wrapped(f"{heavy.ENTRY} --class test t -- npx electron ."))
+        self.assertIsNone(heavy.wrapped(f"{heavy.ENTRY} --class test t -- npm exec playwright -- test"))
+        self.assertEqual(heavy.wrapped(f"{heavy.ENTRY} --class game t -- npm exec playwright -- test"),
+                         "npm exec playwright -- test")
 
     def test_command_table(self):
         cases = [
