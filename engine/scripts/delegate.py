@@ -91,6 +91,8 @@ def submit(store, a):
                              "write_dirs": [str(item) for item in a.write_dir],
                              "image": {"on": True, "off": False, None: None}[a.image],
                              "confirm_full": a.confirm_full}}
+    if a.heavy_policy != "enforce":
+        spec["heavy_policy"] = a.heavy_policy
     if a.keep_open:
         if a.kind != "review":
             raise DelegateError("--keep-open 只用于 --kind review")
@@ -235,6 +237,7 @@ def parse(argv=None):
                         help="只关注这些任务 ID，可重复；省略时关注全部活动/排队任务")
     tasks = commands(root.add_parser("task"), 1)
     add = tasks.add_parser("submit")
+    add.add_argument("--heavy-policy", choices=("enforce", "advise", "off"), default="enforce")
     add.add_argument("--id", type=identifier)
     add.add_argument("--project", type=path)
     add.add_argument("--kind", choices=("code", "review", "image"), default="code")
@@ -327,6 +330,11 @@ def parse(argv=None):
 
 def run(store, a):
     if a.command == "_attempt":
+        requested = int(os.getenv("CM_ATTEMPT_NICE", "10"))
+        if not 0 <= requested <= 19:
+            raise DelegateError("CM_ATTEMPT_NICE 须为 0 到 19")
+        if os.getpriority(os.PRIO_PROCESS, 0) < requested:
+            os.setpriority(os.PRIO_PROCESS, 0, requested)
         ctl.execute(store, a.id, a.reservation)
         return None
     group, action = (a.command, getattr(a, "command_1", None))

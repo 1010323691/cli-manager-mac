@@ -1,0 +1,108 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from cli_manager import backend, heavy
+
+
+class HeavyTest(unittest.TestCase):
+    def test_pools_and_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict(os.environ, CLI_MANAGER_STATE=temp)
+            jobs = []
+
+            def start(category, label):
+                job = subprocess.Popen([heavy.ENTRY, "--class", category, label, "--", "/bin/sleep", "60"], env=env)
+                jobs.append(job)
+                return job
+
+            def until(expected):
+                for _ in range(80):
+                    rows = json.loads(subprocess.check_output([heavy.ENTRY, "--status"], env=env))
+                    if {r["label"]: r["state"] for r in rows} == expected:
+                        return
+                    time.sleep(.05)
+                self.fail(rows)
+
+            try:
+                game = start("game", "one")
+                start("blender", "two")
+                until(dict(one="holding", two="holding"))
+                start("game", "three")
+                second = start("blender", "four")
+                start("test", "five")
+                start("test", "six")
+                until(dict(one="holding", two="holding", three="waiting", four="waiting",
+                           five="holding", six="holding"))
+                start("test", "seven")
+                second.terminate()
+                second.wait(5)
+                jobs[1].terminate()
+                jobs[1].wait(5)
+                until(dict(one="holding", three="waiting", five="holding", six="holding", seven="waiting"))
+                game.kill()
+                game.wait(5)
+                until(dict(three="holding", five="holding", six="holding", seven="waiting"))
+            finally:
+                for job in jobs:
+                    job.terminate()
+                for job in jobs:
+                    job.wait(5)
+
+    def test_command_exit_reaps_background_process(self):
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict(os.environ, CLI_MANAGER_STATE=temp)
+            job = subprocess.run([heavy.ENTRY, "--class", "test", "cleanup", "--", "/bin/sh", "-c",
+                                  "sleep 60 & echo $!; exit 7"], capture_output=True, env=env, timeout=5)
+            self.assertEqual(job.returncode, 7)
+            pid = int(job.stdout)
+            for _ in range(40):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("后台进程仍在运行")
+            self.assertEqual(json.loads(subprocess.check_output([heavy.ENTRY, "--status"], env=env)), [])
+
+    def test_inference(self):
+        for command, category in [("node game_shot.mjs", "game"), ("electron", "game"),
+                                  ("blender -b", "blender"), ("npx tsc", "test")]:
+            self.assertEqual(heavy.infer(command), category)
+        with patch.dict(os.environ, CM_HEAVY_PATTERN_GAME="render-scene"):
+            self.assertEqual(heavy.infer("render-scene"), "game")
+
+    def test_smart_approval(self):
+        gate = backend.CodexGate.__new__(backend.CodexGate)
+        gate.capabilities = {"access": "smart"}
+        gate.task, gate.attempt, gate.env = {}, {"cwd": "/tmp"}, {}
+        gate.denied, gate.secrets, gate.own = set(), [], ["/tmp"]
+        gate.readable, gate.writable = [], ["/tmp"]
+        gate.event, gate.settle, gate.steer = Mock(), Mock(), Mock()
+        for command, decision in [("vitest run", "decline"), (f"{heavy.ENTRY} check -- vitest run", "accept"),
+                                  (f"{heavy.ENTRY} --class blender check -- vitest run", "decline")]:
+            self.assertEqual(gate.handle(gate.METHODS[0], {"command": command})["decision"], decision)
+
+    def test_attempt_nice_inherited(self):
+        code = """
+import delegate, os, subprocess, sys
+from types import SimpleNamespace
+
+def observe(*args):
+    subprocess.run([sys.executable, '-c', 'import os; print(os.getpriority(os.PRIO_PROCESS, 0))'], check=True)
+
+delegate.ctl.execute = observe
+delegate.run(None, SimpleNamespace(command='_attempt', id='fixture', reservation=None))
+"""
+        for value in ("10", "14"):
+            output = subprocess.check_output([sys.executable, "-B", "-c", code], cwd=heavy.ENTRY.parent,
+                                             env=dict(os.environ, CM_ATTEMPT_NICE=value))
+            self.assertGreaterEqual(int(output), int(value))

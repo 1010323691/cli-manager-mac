@@ -8,6 +8,7 @@ import re
 import secrets
 import shutil
 import signal
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -18,7 +19,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import access, backend, workspace
+from . import access, backend, heavy, workspace
 from .store import DelegateError, digest, identifier, identity, lock, write, write_json
 
 ACTIVE = {"starting", "running", "stopping"}
@@ -977,6 +978,8 @@ def run_native(store, instance, task, attempt, directory, cancel):
         source = store.get("attempts", handoff_tasks["source"])
     if task.get("continue_note"):
         prompt += "\n\n## 主会话追加指示\n" + task["continue_note"]
+    if task["kind"] != "image" and task.get("heavy_policy", "enforce") != "off":
+        prompt += f"\n\n## 主机资源规则\n{heavy.RULES} 请申请执行 {shlex.quote(str(heavy.ENTRY))} --class 类别 标签 -- 命令 参数。"
     if task["kind"] == "image":
         work = directory / "work"
         work.mkdir(mode=0o700, exist_ok=True)

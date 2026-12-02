@@ -213,3 +213,20 @@ python3 "$R" task cleanup --all-finished --confirm
 - `task list` 和常驻的 `queue work` 结束时，如果已停止任务的工作副本合计超过 10 GB，会在标准错误输出一行提示和清理命令，标准输出的 JSON 不变。阈值用 `CLI_MANAGER_RESIDUE_WARN_GB` 调整，设为 `0` 关闭。`task list` 的统计最多花 2 秒并缓存 10 分钟。时间内没走完说明文件很多，此时不论是否达到阈值都会提示，并写明数字是下限。
 
 源码对应 [入口、游标和输出](../scripts/delegate.py)、[授权与队列](../scripts/cli_manager/controller.py) 和 [额度与审批协议](../scripts/cli_manager/backend.py)。
+
+### 主机重负载调度
+
+队列继续按账号派发任务。只有重负载命令竞争资源，在工具安装目录执行：
+
+```sh
+scripts/cm-heavy --class game 材质截图 -- node game_shot.mjs
+scripts/cm-heavy 模型烘焙 -- blender -b scene.blend
+scripts/cm-heavy 全量类型检查 -- npx tsc --noEmit
+scripts/cm-heavy --status
+```
+
+状态目录的 heavy 子目录保存锁与活动记录。状态列表中 holding 为持有者，waiting 为等待者。退出或终止包装进程后，监督进程清理命令进程组并释放名额。各会话须共用 CLI_MANAGER_STATE 和同一套上限。
+
+在启动队列前设置环境变量。CM_HEAVY_GAME 默认 1，截图浏览器和 Electron 互斥。CM_HEAVY_TOTAL 默认 2，限制 game 和 blender 的总数。CM_HEAVY_TEST 默认 2，独立限制 vitest、tsc 等全量检查。三项均为正整数。CM_HEAVY_PATTERN_GAME、CM_HEAVY_PATTERN_BLENDER、CM_HEAVY_PATTERN_TEST 可分别替换类别识别正则，按上述顺序忽略大小写匹配。未知命令用 --class 指定。CM_ATTEMPT_NICE 默认 10，可设 0 至 19，尝试及后代继承优先级，已处于更低优先级时保留原值。
+
+task submit --heavy-policy 默认为 enforce。在 Codex 智能审批中，未包装的匹配命令直接拒绝并提示用法；使用简报中的绝对路径包装后按内部命令接受例行检查，额外权限和安全底线继续生效。advise 只提示，off 关闭提示。沙箱内直接执行且未触发审批的命令依靠代理遵守简报。

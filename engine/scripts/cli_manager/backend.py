@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import access
+from . import access, heavy
 from .store import DelegateError, write_json
 
 SKILL = Path(__file__).resolve().parents[2]
@@ -168,6 +168,9 @@ def environment(store, instance, attempt=None):
     for path in (home, tmp, cache, config):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = {key: os.environ[key] for key in CLI_ENV if key in os.environ}
+    if attempt:
+        env.update({k: v for k, v in os.environ.items() if k.startswith("CM_HEAVY_")})
+        env["CLI_MANAGER_STATE"] = str(store.root)
     env.update(HOME=str(home), TMPDIR=str(tmp), XDG_CACHE_HOME=str(cache),
                XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0",
@@ -767,6 +770,25 @@ class CodexGate:
             self.event("approval_auto_allowed", **audit)
             return self.reply(method, payload, True)
         if self.capabilities["access"] == "smart":
+            command = display.get("command", "")
+            if kind == "command" and self.task.get("heavy_policy", "enforce") == "enforce":
+                inner = heavy.wrapped(command)
+                if inner:
+                    inner_floor, paths = access.classify_command(
+                        inner, display.get("cwd"), secrets=self.secrets, writable=self.writable,
+                        env_home=self.env.get("HOME"))
+                    floor = floor or inner_floor
+                    request.update(floor=floor, session_allow=floor is None)
+                    audit["floor"] = floor
+                    if inner_floor == "credential":
+                        self.settle(request, "deny", "floor")
+                        return self.refuse(method, payload, "凭据访问", "安全底线禁止读写凭据路径。")
+                    display = {**display, "command": inner, "paths": paths}
+                elif heavy.infer(command):
+                    self.settle(request, "deny", "heavy")
+                    self.event("approval_heavy_denied", **audit)
+                    return self.refuse(method, payload, "重负载命令",
+                                       f"{heavy.RULES} 请使用 {heavy.ENTRY} --class 类别 标签 -- 命令。")
             review = access.smart_review(kind, display, floor, secrets=self.secrets, own=self.own,
                                          readable=self.readable)
             if review is None:
