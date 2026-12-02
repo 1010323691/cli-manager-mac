@@ -415,24 +415,27 @@ def materialize_lfs(repo, work, original, commit):
             try:
                 if source.resolve() != source or not source.is_file() or source.stat().st_size != int(match[2]):
                     continue
-                with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-                    staged = Path(temp) / "data"
-                    try:
-                        cloned = clone(source, staged)
-                    except OSError:
-                        cloned = False
-                    if not cloned:
-                        staged.unlink(missing_ok=True)
-                        shutil.copyfile(source, staged, follow_symlinks=False)
-                    if staged.is_symlink():
-                        continue
-                    with staged.open("rb") as stream:
-                        if hashlib.file_digest(stream, "sha256").hexdigest() != oid:
-                            continue
-                    staged.chmod(stat.S_IMODE(mode))
-                    staged.replace(path)
             except OSError:
                 continue
+            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+                staged = Path(temp) / "data"
+                try:
+                    cloned = clone(source, staged)
+                except OSError:
+                    cloned = False
+                if not cloned:
+                    staged.unlink(missing_ok=True)
+                    try:
+                        shutil.copyfile(source, staged, follow_symlinks=False)
+                    except OSError:
+                        continue
+                if staged.is_symlink():
+                    continue
+                with staged.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != oid:
+                        continue
+                staged.chmod(stat.S_IMODE(mode))
+                staged.replace(path)
             manifest[relative] = [oid, blobs[relative], int(match[2]), path_stamp(path)]
             break
         else:

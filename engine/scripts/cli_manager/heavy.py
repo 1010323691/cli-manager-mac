@@ -14,13 +14,17 @@ from pathlib import Path
 ENTRY = Path(__file__).resolve().parents[1] / "cm-heavy"
 RULES = "game（游戏浏览器、Electron）默认互斥，可与 Blender 并行，两类合计最多 2 路；test（vitest、tsc）独立 2 路。"
 PATTERNS = {"game": r"game_shot|av_shot|shell_shot|msedge|microsoft edge|chrome|chromium|playwright|puppeteer|electron",
-            "blender": r"blender", "test": r"\b(vitest|tsc)\b|(?:npm|pnpm|yarn) (?:run )?test\b"}
+            "blender": r"blender", "test": r"\b(vitest|tsc)\b|\b(?:npm|pnpm|yarn|npx|bunx?)\s+.*?\btest\b"}
+
+
+def classes(command):
+    """Every heavy class whose pattern the command text matches, in PATTERNS order."""
+    return [name for name, default in PATTERNS.items()
+            if re.search(os.getenv("CM_HEAVY_PATTERN_" + name.upper(), default), command, re.I)]
 
 
 def infer(command):
-    for name, default in PATTERNS.items():
-        if re.search(os.getenv("CM_HEAVY_PATTERN_" + name.upper(), default), command, re.I):
-            return name
+    return next(iter(classes(command)), None)
 
 
 OPERATORS = set(";&|<>()")
@@ -97,33 +101,11 @@ def launched(words):
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word, re.S):
             continue
         named.append(os.path.basename(word))
-        if named[-1] in {"npm", "pnpm", "yarn", "npx"}:
-            manager = named[-1]
-            value_options = {
-                "npm": {"--prefix", "-C", "--workspace", "-w", "--userconfig", "--cache", "--registry"},
-                "pnpm": {"--filter", "-F", "--dir", "-C", "--package"},
-                "yarn": {"--cwd"},
-                "npx": {"-p", "--package"},
-            }[manager]
-            args = iter(words[index + 1:])
-
-            def operand():
-                for arg in args:
-                    if arg in value_options:
-                        next(args, None)
-                    elif not arg.startswith("-"):
-                        return arg
-                return ""
-
-            target = operand()
-            if manager != "npx":
-                if target in {"run", "run-script", "exec", "x", "dlx"}:
-                    if target in {"dlx", "exec"}:
-                        value_options.update(("-p", "--package"))
-                    target = operand()
-                elif manager == "npm" and target in {"t", "tst"}:
-                    target = "test"
-            named.append(os.path.basename(target))
+        if named[-1] in {"npm", "pnpm", "yarn", "npx", "bunx", "bun"}:
+            for arg in words[index + 1:]:
+                if not arg.startswith("-"):
+                    name = os.path.basename(arg)
+                    named.append("test" if name in {"t", "tst"} else name)
             break
         if os.path.basename(word) not in LAUNCHERS and not word.startswith("-"):
             break
@@ -157,7 +139,9 @@ def wrapped(command):
     if not child:
         return None
     if len(opts) in (2, 3) and opts[0] == "--class" and opts[1] in PATTERNS:
-        if infer(launched(child)) not in (None, opts[1]):
+        # Launcher arguments may name other tools (electron.test.js); the declared class only has to be one of them.
+        found = classes(launched(child))
+        if found and opts[1] not in found:
             return None
     elif len(opts) != 1 or not infer(" ".join(child)):
         return None

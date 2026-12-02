@@ -1,4 +1,5 @@
 """End-to-end tests for the public CLI, with local process protocols and disposable projects."""
+import errno
 import hashlib
 import json
 import os
@@ -228,6 +229,14 @@ class CliTest(unittest.TestCase):
         repo, work = Path(attempt["repo"]), Path(attempt["work"])
         self.assertEqual((work / "model.glb").read_bytes(), content)
         self.assertEqual(workspace.snapshot(repo, work, attempt["base"]), attempt["base"])
+        target = work / "model.glb"
+        target.write_text(pointer)
+        denied = PermissionError(errno.EACCES, "permission denied", str(target))
+        with patch.object(Path, "replace", autospec=True, side_effect=denied) as replace:
+            with self.assertRaises(PermissionError) as raised:
+                workspace.materialize_lfs(repo, work, self.project, attempt["base"])
+        self.assertIs(raised.exception, denied)
+        self.assertEqual(replace.call_args.args[1], target)
         for checkout_available in (True, False):
             with self.subTest(checkout_available=checkout_available):
                 checkout = self.project / "model.glb"

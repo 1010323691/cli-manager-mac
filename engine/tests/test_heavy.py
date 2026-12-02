@@ -110,9 +110,21 @@ time.sleep(10)
                             marker], env=dict(os.environ, CM_HEAVY_DIR=temp), check=True, timeout=8)
             self.assertTrue(marker.exists())
 
+    def test_explicit_class_accepts_any_matching_launcher(self):
+        for child in ("npm test -- electron.test.js", "pnpm exec vitest chrome.spec.ts", "npx vitest run electron.test.js"):
+            self.assertEqual(heavy.wrapped(f"{heavy.ENTRY} --class test t -- {child}"), child, child)
+        self.assertIsNone(heavy.wrapped(f"{heavy.ENTRY} --class test t -- npx electron ."))
+
     def test_command_table(self):
         cases = [
             ("npm --prefix frontend run test", "test"),
+            ("npm --loglevel silent run test", "test"),
+            ("pnpm --reporter silent test", "test"),
+            ("yarn --mutex network vitest", "test"),
+            ("npx --yes vitest", "test"),
+            ("bun run test", "test"),
+            ("bunx --yes tools/vitest", "test"),
+            ("npm --prefix test run build", "test"),  # 目录名也参与保守判断。
             ("npm -w pkg test", "test"),
             ("npm -C app run-script test", "test"),
             ("npm --userconfig cfg t", "test"),
