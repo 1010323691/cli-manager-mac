@@ -416,7 +416,14 @@ def materialize_lfs(repo, work, original, commit):
                 continue
             with tempfile.TemporaryDirectory(dir=path.parent) as temp:
                 staged = Path(temp) / "data"
-                if not clone(source, staged) or staged.is_symlink():
+                try:
+                    cloned = clone(source, staged)
+                except OSError:
+                    cloned = False
+                if not cloned:
+                    staged.unlink(missing_ok=True)
+                    shutil.copyfile(source, staged, follow_symlinks=False)
+                if staged.is_symlink():
                     continue
                 with staged.open("rb") as stream:
                     if hashlib.file_digest(stream, "sha256").hexdigest() != oid:

@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,59 @@ class HeavyTest(unittest.TestCase):
                 self.fail("后台进程仍在运行")
             self.assertEqual(json.loads(subprocess.check_output([heavy.ENTRY, "--status"], env=env)), [])
 
+    def test_preserves_exit_seven_on_group_permission_error(self):
+        code = """
+from cli_manager import heavy
+from unittest.mock import patch
+with patch.object(heavy.os, 'killpg', side_effect=PermissionError):
+    raise SystemExit(heavy.main(['--class', 'test', 'exit', '--', '/bin/sh', '-c', 'exit 7']))
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            for _ in range(20):
+                job = subprocess.run([sys.executable, "-B", "-c", code], cwd=heavy.ENTRY.parent,
+                                     env=dict(os.environ, CM_HEAVY_DIR=temp), timeout=5)
+                self.assertEqual(job.returncode, 7)
+
+    def test_descendant_finishes_term_cleanup(self):
+        code = """
+import os, signal, sys, time
+from pathlib import Path
+reader, writer = os.pipe()
+if os.fork():
+    os.close(writer)
+    os.read(reader, 1)
+    os._exit(0)
+def cleanup(*_):
+    time.sleep(.2)
+    Path(sys.argv[1]).touch()
+    os._exit(0)
+signal.signal(signal.SIGTERM, cleanup)
+os.write(writer, b'1')
+time.sleep(10)
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / "clean"
+            subprocess.run([heavy.ENTRY, "--class", "test", "cleanup", "--", sys.executable, "-c", code,
+                            marker], env=dict(os.environ, CM_HEAVY_DIR=temp), check=True, timeout=8)
+            self.assertTrue(marker.exists())
+
+    def test_package_manager_targets(self):
+        for command in ("npm run test", "npm exec tsc -- --noEmit", "pnpm run test:unit", "yarn test"):
+            self.assertEqual(heavy.detect(command), "test", command)
+
+    def test_literal_arguments_survive_review(self):
+        command = f"{heavy.ENTRY} --class test check -- vitest '&' '$(literal)'"
+        self.assertEqual(shlex.split(heavy.wrapped(command)), ["vitest", "&", "$(literal)"])
+
+    def test_explicit_class_ignores_filename(self):
+        for label in ("", "check "):
+            command = f"{heavy.ENTRY} --class test {label}-- npx vitest run electron.test.js"
+            self.assertEqual(heavy.wrapped(command), "npx vitest run electron.test.js")
+        with tempfile.TemporaryDirectory() as temp:
+            job = subprocess.run([heavy.ENTRY, "--class", "test", "--", "/bin/echo", "electron.test.js"],
+                                 env=dict(os.environ, CM_HEAVY_DIR=temp), capture_output=True, check=True)
+            self.assertEqual(job.stdout.strip(), b"electron.test.js")
+
     def test_inference(self):
         for command, category in [("node game_shot.mjs", "game"), ("electron", "game"),
                                   ("blender -b", "blender"), ("npx tsc", "test")]:
@@ -111,9 +165,13 @@ class HeavyTest(unittest.TestCase):
         gate.denied, gate.secrets, gate.own = set(), [], ["/tmp"]
         gate.readable, gate.writable = [], ["/tmp"]
         gate.event, gate.settle, gate.steer = Mock(), Mock(), Mock()
-        for command, decision in [("vitest run", "decline"), (f"{heavy.ENTRY} check -- vitest run", "accept"),
+        for command, decision in [("vitest run", "decline"),
+                                  ("npm run test", "decline"), ("npm exec tsc -- --noEmit", "decline"),
+                                  (f"{heavy.ENTRY} check -- vitest '&' '$(literal)'", "accept"), (f"{heavy.ENTRY} check -- vitest run", "accept"),
                                   (f"{heavy.ENTRY} --class blender check -- vitest run", "decline")]:
             self.assertEqual(gate.handle(gate.METHODS[0], {"command": command})["decision"], decision)
+            if decision == "decline":
+                self.assertIn(str(heavy.ENTRY), gate.steer.call_args.args[0])
 
     def test_attempt_nice_inherited(self):
         code = """

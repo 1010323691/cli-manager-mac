@@ -209,7 +209,7 @@ class CliTest(unittest.TestCase):
     def approve(self, task):
         return self.cli("task", "review", "approve", task["id"], "--revision", task["report"])["approved"]
 
-    def test_local_lfs_content_stays_out_of_checkpoint(self):
+    def test_lfs_copy_fallback_stays_out_of_checkpoint(self):
         content = b"local model"
         oid = hashlib.sha256(content).hexdigest()
         pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(content)}\n"
@@ -222,7 +222,7 @@ class CliTest(unittest.TestCase):
         obj.write_bytes(content)
         folder = self.root / "baseline"
         baseline = workspace.freeze(self.project, folder, [])
-        with patch.object(workspace, "clone", side_effect=shutil.copyfile):
+        with patch.object(workspace, "clone", side_effect=OSError("cross-device clone")):
             attempt = workspace.setup(self.root / "attempt", folder / "baseline.git", {"baseline": baseline},
                                       {"id": "model"}, [])
         repo, work = Path(attempt["repo"]), Path(attempt["work"])

@@ -366,20 +366,24 @@ class OpenTierTest(unittest.TestCase):
         self.assertIn("approval_smart_allowed", kinds)
         self.assertIn("approval_smart_referred", kinds)
 
-    def test_local_script_rule_matches_arguments_and_audits(self):
+    def test_wrapped_local_script_rule_matches_and_audits(self):
         script = self.project / "tool.py"
         script.write_text("# fixture\n" * 30000)
         self.git("add", "tool.py")
         self.git("commit", "-qm", "local tool")
         rule = r"python3 tool[.]py --frame [0-9]+"
         self.submit("rule", "codex1", "approve-command python3 tool.py --frame 1\n"
-                    "approve-command python3 tool.py --frame 2\nedit change.txt done", "--auto-allow", rule)
+                    "approve-command /bin/zsh -lc 'python3 tool.py --frame 2'\nedit change.txt done", "--auto-allow", rule)
         self.launch()
         self.wait("rule", {"review"})
         events = [row for kind, row in self.events("rule") if kind == "approval_rule_allowed"]
         self.assertEqual([e["command"] for e in events],
-                         ["python3 tool.py --frame 1", "python3 tool.py --frame 2"])
+                         ["python3 tool.py --frame 1", "/bin/zsh -lc 'python3 tool.py --frame 2'"])
         self.assertTrue(all(e["rule"] == rule for e in events))
+        for operator in ("&&", ";"):
+            compound = f"/bin/bash -lc 'python3 tool.py {operator} python3 tool.py'"
+            self.assertIsNone(access.local_script_rule([".*"], {"command": compound, "cwd": str(self.project)},
+                                                       None, str(self.project)))
         display = {"command": "python3 tool.py ../outside", "cwd": str(self.project)}
         self.assertIsNone(access.local_script_rule([".*"], display, None, str(self.project)))
 

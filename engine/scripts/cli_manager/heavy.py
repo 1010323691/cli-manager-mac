@@ -7,13 +7,14 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 ENTRY = Path(__file__).resolve().parents[1] / "cm-heavy"
 RULES = "game（游戏浏览器、Electron）默认互斥，可与 Blender 并行，两类合计最多 2 路；test（vitest、tsc）独立 2 路。"
 PATTERNS = {"game": r"game_shot|av_shot|shell_shot|msedge|microsoft edge|chrome|chromium|playwright|puppeteer|electron",
-            "blender": r"blender", "test": r"\b(vitest|tsc)\b|npm (run )?test\b"}
+            "blender": r"blender", "test": r"\b(vitest|tsc)\b|(?:npm|pnpm|yarn) (?:run )?test\b"}
 
 
 def infer(command):
@@ -39,22 +40,24 @@ def unwrap(command):
 
 def segments(command):
     """Simple commands split at unquoted control operators, or None when the text cannot be parsed."""
-    if "`" in command or "$(" in command:
-        return None
+    # Preserve raw quoting until after locating shell boundaries.
+    pieces = re.compile(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\.|\$\(|`|[;&|<>()\n]+|[^'"\\$;&|<>()`\n]+|.""", re.S)
+    parts, current = [], []
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
+        for match in pieces.finditer(command):
+            raw = match.group()
+            if raw in ("'", '"', "$(", "`") or (raw.startswith('"') and re.search(r"\$\(|`", raw)):
+                return None
+            if set(raw) <= OPERATORS | {"\n"}:
+                words = shlex.split("".join(current))
+                if words:
+                    parts.append(words)
+                current = []
+            else:
+                current.append(raw)
+        current = shlex.split("".join(current))
     except ValueError:
         return None
-    parts, current = [], []
-    for token in tokens:
-        if token and set(token) <= OPERATORS:
-            if current:
-                parts.append(current)
-            current = []
-        else:
-            current.append(token)
     if current:
         parts.append(current)
     return parts
@@ -64,8 +67,15 @@ def launched(words):
     """The words that name what a simple command runs: the program, and the script after a launcher."""
     words = [w for w in words if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w)]
     named = []
-    for word in words:
+    for index, word in enumerate(words):
         named.append(os.path.basename(word))
+        if named[-1] in {"npm", "pnpm", "yarn", "npx"}:
+            args = (arg for arg in words[index + 1:] if not arg.startswith("-"))
+            target = next(args, "")
+            if named[-1] != "npx" and target in {"run", "exec"}:
+                target = next(args, "")
+            named.append(os.path.basename(target))
+            break
         if os.path.basename(word) not in LAUNCHERS and not word.startswith("-"):
             break
     return " ".join(named)
@@ -97,8 +107,8 @@ def wrapped(command):
     opts, child = words[1:split], words[split+1:]
     if not child:
         return None
-    if len(opts) == 3 and opts[0] == "--class" and opts[1] in PATTERNS:
-        if infer(" ".join(child)) not in (None, opts[1]):
+    if len(opts) in (2, 3) and opts[0] == "--class" and opts[1] in PATTERNS:
+        if infer(launched(child)) not in (None, opts[1]):
             return None
     elif len(opts) != 1 or not infer(" ".join(child)):
         return None
@@ -124,6 +134,9 @@ def main(argv=None):
     parser.add_argument("--class", dest="category", choices=PATTERNS)
     parser.add_argument("label", nargs="?")
     parser.add_argument("command", nargs=argparse.REMAINDER)
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) >= 4 and argv[0] == "--class" and argv[2] == "--":
+        argv = [*argv[:2], os.path.basename(argv[3]), *argv[2:]]
     args = parser.parse_args(argv)
     # Attempts get CM_HEAVY_DIR only: exporting the controller state into an attempt would let its
     # commands reach the live queue database.
@@ -199,20 +212,16 @@ def main(argv=None):
         finally:
             if child:
                 # Let browsers and Blender close their profiles and files before the hard stop.
-                for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, None)):
-                    try:
-                        os.killpg(child.pid, sig)
-                    except ProcessLookupError:
-                        break
-                    if grace is None:
-                        break
-                    deadline = time.monotonic() + grace
-                    while child.poll() is None and time.monotonic() < deadline:
-                        time.sleep(.05)
-                    try:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        child.poll()
                         os.killpg(child.pid, 0)
-                    except ProcessLookupError:
-                        break
+                        time.sleep(.05)
+                    os.killpg(child.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
                 child.wait()
             if record:
                 record.close()

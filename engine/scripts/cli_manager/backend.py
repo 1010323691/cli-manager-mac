@@ -771,6 +771,7 @@ class CodexGate:
             return self.reply(method, payload, True)
         if self.capabilities["access"] == "smart":
             command = display.get("command", "")
+            inner = None
             if kind == "command" and self.task.get("heavy_policy", "enforce") == "enforce":
                 inner = heavy.wrapped(command)
                 if inner:
@@ -793,7 +794,11 @@ class CodexGate:
                     if kind == "command" and self.task.get("auto_allow") else None)
             review = access.smart_review(kind, display, floor, secrets=self.secrets, own=self.own,
                                          readable=self.readable,
+                                         wrapped_child=bool(inner),
                                          script_limit=(4 * 1024 * 1024 if rule else access.SCRIPT_LIMIT))
+            if (kind == "command" and self.task.get("auto_allow") and heavy.unwrap(command) != command
+                    and len(heavy.segments(heavy.unwrap(command)) or []) > 1):
+                review = review or "复合命令需要人工审批"
             if rule and review is None:
                 self.settle({**request, "rule": rule}, "allow", "rule")
                 self.event("approval_rule_allowed", rule=rule, **audit)
