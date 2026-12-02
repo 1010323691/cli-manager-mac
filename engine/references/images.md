@@ -8,7 +8,7 @@
 python3 "$R" task submit --kind image --id cover --instance codex1 \
   --prompt '生成一张 1536×1024 的封面，沿用参考图的配色，但采用新的构图' \
   --reference "$HOME/reference.png"
-python3 "$R" queue work --parallel 4
+python3 "$R" queue work
 python3 "$R" task status cover
 ```
 

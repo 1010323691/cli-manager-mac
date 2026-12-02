@@ -25,6 +25,9 @@ ACTIVE = {"starting", "running", "stopping"}
 # `closed`: a read-only review whose conclusion is recorded; it has nothing to apply.
 FINISHED = {"applied", "cancelled", "discarded", "closed"}
 PROBE_TTL = 120
+# The queue's global slot count is never a fixed number chosen by whoever started the worker:
+# every scheduling round it is SLOTS_PER_ACCOUNT x the accounts that can take work right now.
+SLOTS_PER_ACCOUNT = 2
 # Parts of an attempt directory that only a live or resumable attempt needs. Run logs stay.
 WORKING_PARTS = ("work", "repo.git", "tmp")
 RESIDUE_CACHE = "residue.json"
@@ -488,17 +491,52 @@ def model_settings(task, provider, available, prior):
     return {"model": model, "effort": effort}
 
 
+def schedulable(instance):
+    """Whether an instance's login can take any work, before task-specific checks."""
+    info = instance.get("status") or {}
+    account = instance.get("bound_account")
+    return not (instance.get("auth_busy") or instance.get("deleting")
+                or not account or not info.get("logged_in") or info.get("account") != account
+                or info.get("schema") != backend.PROBE_SCHEMA
+                or not instance.get("probed_at")  # invalidated (e.g. account mismatch): wait for a re-probe
+                or (instance["provider"] == "codex" and not instance.get("bound_scoped")))
+
+
+def account_limited(store, account, now, attempts=None):
+    return any(a.get("account") == account and a.get("limited_until", 0) > now
+               for a in (store.rows("attempts") if attempts is None else attempts))
+
+
+def available_accounts(store, now, instances=None):
+    """Bound account keys (provider + email + workspace) that are logged in and not out of quota.
+
+    Several instances on one account count once: the key is the same account identity that
+    quota records and load balancing already merge on.
+    """
+    attempts = store.rows("attempts")
+    accounts = set()
+    for instance in store.rows("instances") if instances is None else instances:
+        account = instance.get("bound_account")
+        if account in accounts or not schedulable(instance):
+            continue
+        if current_quota(store, instance, now)[0] or account_limited(store, account, now, attempts):
+            continue
+        accounts.add(account)
+    return accounts
+
+
+def global_limit(store, now=None, instances=None):
+    """The queue-wide slot count for this round: SLOTS_PER_ACCOUNT per available account (0 when none)."""
+    return SLOTS_PER_ACCOUNT * len(available_accounts(store, time.time() if now is None else now, instances))
+
+
 def choose(store, task, instances, active, now):
     candidates = []
     allowed = [task["target"]] if task.get("target") else task["allowed"]
     for instance in instances:
         name, info = instance["id"], instance.get("status") or {}
         account = instance.get("bound_account")
-        if (name not in allowed or instance.get("auth_busy") or instance.get("deleting")
-                or not account or not info.get("logged_in") or info.get("account") != account
-                or info.get("schema") != backend.PROBE_SCHEMA
-                or not instance.get("probed_at")  # invalidated (e.g. account mismatch): wait for a re-probe
-                or (instance["provider"] == "codex" and not instance.get("bound_scoped"))):
+        if name not in allowed or not schedulable(instance):
             continue
         generation = task.get("bindings", {}).get(name)
         if generation is not None and generation != instance["generation"]:
@@ -516,7 +554,7 @@ def choose(store, task, instances, active, now):
         if settings is None:
             continue
         blocked, observed, used = current_quota(store, instance, now)
-        if any(a.get("account") == account and a.get("limited_until", 0) > now for a in store.rows("attempts")):
+        if account_limited(store, account, now):
             blocked = True
         if blocked:
             continue
@@ -585,81 +623,146 @@ def recover_session(attempt):
     return result
 
 
-def dispatch(store, *, parallel, once):
-    with lock(store.root / "locks" / "queue-worker", blocking=False):
-        children = []
-        while True:
-            children[:] = [child for child in children if child.poll() is None]
-            reconcile(store)
-            tasks = store.rows("tasks")
-            active = [attempt for attempt in store.rows("attempts") if attempt["state"] in ACTIVE]
-            pending = [task for task in tasks if task["state"] in {"queued", "waiting_quota"}]
-            if pending and len(active) < parallel:
-                wanted = {name for task in pending for name in
-                          ([task["target"]] if task.get("target") else task["allowed"])}
-                for instance in store.rows("instances"):
-                    if instance["id"] not in wanted or instance.get("auth_busy") or instance.get("deleting"):
-                        continue
-                    try:
-                        with instance_lock(store, instance["id"]):
-                            refresh_instance(store, instance)
-                    except DelegateError:
-                        continue
-                for original in pending:
-                    if len(active) >= parallel:
-                        break
-                    with store.transaction():
+QUEUE_WORKER_INFO = "queue-worker.json"
+
+
+class QueueBusy(DelegateError):
+    """Another queue worker holds the state directory; it schedules every session's tasks."""
+
+    def __init__(self, message, *, dynamic):
+        super().__init__(message)
+        self.dynamic = dynamic
+
+
+def queue_worker_info(store):
+    """The running worker's self-description, or None for a worker that predates the dynamic limit."""
+    try:
+        info = read(store.root / "locks" / QUEUE_WORKER_INFO)
+        os.kill(int(info["pid"]), 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return info if info.get("limit") == "dynamic" else None
+
+
+def queue_limit(store):
+    now = time.time()
+    accounts = available_accounts(store, now)
+    active = sum(a["state"] in ACTIVE for a in store.rows("attempts"))
+    pending = sum(t["state"] in {"queued", "waiting_quota"} for t in store.rows("tasks"))
+    worker = queue_worker_info(store)
+    return {"limit": SLOTS_PER_ACCOUNT * len(accounts), "available_accounts": len(accounts),
+            "slots_per_account": SLOTS_PER_ACCOUNT, "active": active, "pending": pending,
+            "worker": {"pid": worker["pid"], "limit": "dynamic"} if worker else None}
+
+
+def dispatch(store, *, once):
+    """Run the queue. The global limit is recomputed every round; no caller can fix or lower it."""
+    info_path = store.root / "locks" / QUEUE_WORKER_INFO
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(lock(store.root / "locks" / "queue-worker", blocking=False))
+        except DelegateError as error:
+            info = queue_worker_info(store)
+            if info:
+                raise QueueBusy(f"队列进程已在运行（PID {info['pid']}），它每轮按可用账户动态计算全局并发，"
+                                "会派发本会话的新任务，无需重启或另起队列", dynamic=True) from error
+            raise QueueBusy("已有旧版队列进程在运行：它在启动时定死了全局并发上限，新提交的任务可能排队。"
+                            "不要杀掉它（会带走运行中的尝试）；等它排空退出后再运行 queue work，"
+                            "或由启动它的会话在其任务结束后重启", dynamic=False) from error
+        # Held under the worker lock, so only this process writes or removes it.
+        write_json(info_path, {"pid": os.getpid(), "limit": "dynamic", "started": time.time()})
+        stack.callback(info_path.unlink, missing_ok=True)
+        _dispatch(store, once=once)
+
+
+def _dispatch(store, *, once):
+    children = []
+    while True:
+        children[:] = [child for child in children if child.poll() is None]
+        reconcile(store)
+        tasks = store.rows("tasks")
+        active = [attempt for attempt in store.rows("attempts") if attempt["state"] in ACTIVE]
+        pending = [task for task in tasks if task["state"] in {"queued", "waiting_quota"}]
+        limit = global_limit(store) if pending else 0
+        # With no usable account yet, probe anyway: the probe is what can make one usable.
+        if pending and (len(active) < limit or not limit):
+            wanted = {name for task in pending for name in
+                      ([task["target"]] if task.get("target") else task["allowed"])}
+            for instance in store.rows("instances"):
+                if instance["id"] not in wanted or instance.get("auth_busy") or instance.get("deleting"):
+                    continue
+                try:
+                    with instance_lock(store, instance["id"]):
+                        refresh_instance(store, instance)
+                except DelegateError:
+                    continue
+            limit = global_limit(store)
+            if not limit:
+                # No logged-in account with quota means no eligible instance for any task:
+                # dispatch nothing and record why, without failing.
+                with store.transaction():
+                    for original in pending:
                         task = store.get("tasks", original["id"])
-                        if task["state"] not in {"queued", "waiting_quota"} or task.get("wait_until", 0) > time.time():
-                            continue
-                        try:
-                            revisions = dependencies(store, task)
-                        except DelegateError:
-                            if task.get("blocked_by") != "dependencies":
-                                task["blocked_by"] = "dependencies"
-                                store.put("tasks", task)
-                                store.event(task["id"], "waiting_for_dependencies")
-                            continue
-                        instance, reason = choose(store, task, store.rows("instances"), active, time.time())
-                        if not instance:
-                            if task.get("blocked_by") != "eligible_instance":
-                                task["blocked_by"] = "eligible_instance"
-                                store.put("tasks", task)
-                                store.event(task["id"], "waiting_for_instance")
-                            continue
-                        attempt_id = task["attempt"] if task.get("native_resume") else new_id("attempt")
-                        previous = store.get("attempts", attempt_id, required=False) or {}
-                        attempt = {**previous, "id": attempt_id, "task": task["id"], "instance": instance["id"],
-                                   "account": instance["bound_account"], "generation": instance["generation"],
-                                   "quota_before": (instance.get("status") or {}).get("quota"),
-                                   "model_selection": reason["model_selection"],
-                                   "state": "starting", "reserved": time.time(), "pid": None, "identity": None,
-                                   "reservation": secrets.token_hex(12),
-                                   "stop": None, "revisions": list(revisions.items()), "outcome": None}
-                        task.setdefault("bindings", {})[instance["id"]] = instance["generation"]
-                        task.update(state="starting", attempt=attempt_id, blocked_by=None)
-                        store.put("attempts", attempt)
-                        store.put("tasks", task)
-                        store.event(task["id"], "scheduled", instance=instance["id"], attempt=attempt_id, reason=reason)
-                    env = {**os.environ, "CLI_MANAGER_STATE": str(store.root)}
+                        if (task["state"] in {"queued", "waiting_quota"}
+                                and task.get("blocked_by") != "eligible_instance"):
+                            task["blocked_by"] = "eligible_instance"
+                            store.put("tasks", task)
+                            store.event(task["id"], "waiting_for_instance", available_accounts=0)
+            for original in pending:
+                if len(active) >= limit:
+                    break
+                with store.transaction():
+                    task = store.get("tasks", original["id"])
+                    if task["state"] not in {"queued", "waiting_quota"} or task.get("wait_until", 0) > time.time():
+                        continue
                     try:
-                        queue_log = store.task_dir(task["id"]) / "supervisor.log"
-                        with queue_log.open("ab") as output:
-                            child = subprocess.Popen(
-                                [sys.executable, str(ENTRY), "_attempt", attempt_id, attempt["reservation"]], env=env,
-                                stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True,
-                            )
-                        children.append(child)
-                    except OSError:
-                        with store.transaction():
-                            attempt["reserved"] = 0
-                            store.put("attempts", attempt)
-                        reconcile(store)
-                        raise
-                    active.append(attempt)
-            if once or (not active and not pending):
-                return
-            time.sleep(.5 if active else 3)
+                        revisions = dependencies(store, task)
+                    except DelegateError:
+                        if task.get("blocked_by") != "dependencies":
+                            task["blocked_by"] = "dependencies"
+                            store.put("tasks", task)
+                            store.event(task["id"], "waiting_for_dependencies")
+                        continue
+                    instance, reason = choose(store, task, store.rows("instances"), active, time.time())
+                    if not instance:
+                        if task.get("blocked_by") != "eligible_instance":
+                            task["blocked_by"] = "eligible_instance"
+                            store.put("tasks", task)
+                            store.event(task["id"], "waiting_for_instance")
+                        continue
+                    attempt_id = task["attempt"] if task.get("native_resume") else new_id("attempt")
+                    previous = store.get("attempts", attempt_id, required=False) or {}
+                    attempt = {**previous, "id": attempt_id, "task": task["id"], "instance": instance["id"],
+                               "account": instance["bound_account"], "generation": instance["generation"],
+                               "quota_before": (instance.get("status") or {}).get("quota"),
+                               "model_selection": reason["model_selection"],
+                               "state": "starting", "reserved": time.time(), "pid": None, "identity": None,
+                               "reservation": secrets.token_hex(12),
+                               "stop": None, "revisions": list(revisions.items()), "outcome": None}
+                    task.setdefault("bindings", {})[instance["id"]] = instance["generation"]
+                    task.update(state="starting", attempt=attempt_id, blocked_by=None)
+                    store.put("attempts", attempt)
+                    store.put("tasks", task)
+                    store.event(task["id"], "scheduled", instance=instance["id"], attempt=attempt_id, reason=reason)
+                env = {**os.environ, "CLI_MANAGER_STATE": str(store.root)}
+                try:
+                    queue_log = store.task_dir(task["id"]) / "supervisor.log"
+                    with queue_log.open("ab") as output:
+                        child = subprocess.Popen(
+                            [sys.executable, str(ENTRY), "_attempt", attempt_id, attempt["reservation"]], env=env,
+                            stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True,
+                        )
+                    children.append(child)
+                except OSError:
+                    with store.transaction():
+                        attempt["reserved"] = 0
+                        store.put("attempts", attempt)
+                    reconcile(store)
+                    raise
+                active.append(attempt)
+        if once or (not active and not pending):
+            return
+        time.sleep(.5 if active else 3)
 
 
 def validate_report(result):
