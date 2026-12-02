@@ -127,7 +127,13 @@ SwiftTerm 固定于 MIT 许可的 v1.17.0，许可证随应用打包。当前使
 - 只读审查任务（`--kind review`）正常结束后直接进入 `closed`，不再停在 `review`；要在原会话追问的审查任务提交时加 `--keep-open`。桌面应用显示为「已结束」。
 - 新增 `task cleanup --all-finished`，先预览路径和合计体积，加 `--confirm` 才删除，支持 `--state` 和 `--older-than`。
 - `task list` 和 `queue work` 在已停止任务的工作副本超过 10 GB 时给出提示（`CLI_MANAGER_RESIDUE_WARN_GB` 调整）。
-- 文档补充：`queue work --parallel` 是全局上限；宿主按进程树停止队列时会带走运行中的尝试。
+- 文档补充：宿主按进程树停止队列时会带走运行中的尝试。
+
+### 全局并发改为动态（2026-12）
+
+- 禁止由某个会话定死全局并发。队列每轮按「可用账户数 × 2」计算上限：账户按提供方、邮箱和工作区去重，未登录、撞限或被服务端禁用的账户不计；可用账户为 0 时不派发也不报错。
+- `queue work --parallel` 停用：参数仍被接受，但值被忽略并给出弃用提示。任务级 `task submit --parallel` 和实例级 `instance create --parallel` 不变。
+- 已有队列进程在运行时，`queue work` 返回 `already_running` 并以 0 退出，新任务由正在运行的队列派发；新增 `queue limit` 查看本轮上限。升级前启动的旧版队列仍按旧上限运行，等它排空退出后生效。
 
 状态表、保留规则和主会话的清理职责见 [任务状态与清理](engine/references/scheduling.md#任务状态与清理)。升级前已经结束的任务不会被追溯清理，运行一次 `task cleanup --all-finished` 处理。
 

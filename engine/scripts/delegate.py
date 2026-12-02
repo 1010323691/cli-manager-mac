@@ -224,7 +224,10 @@ def parse(argv=None):
     ledger.add_argument("id", nargs="?", type=identifier)
     queue = commands(root.add_parser("queue"), 1)
     work = queue.add_parser("work")
-    work.add_argument("--parallel", type=positive, default=4)
+    # Deprecated: accepted so old invocations still start, but ignored. A worker started by one
+    # session must never fix the queue-wide limit for every other session.
+    work.add_argument("--parallel", type=positive, help=argparse.SUPPRESS)
+    queue.add_parser("limit", help="查看本轮动态全局并发上限（可用账户数 × 2）与队列进程")
     work.add_argument("--once", action="store_true", help="扫描并派发一轮后退出")
     qwatch = queue.add_parser("watch", help="等待任意活动任务出现待批请求或走出运行/排队态")
     qwatch.add_argument("--wait", type=positive, default=300)
@@ -359,7 +362,19 @@ def run(store, a):
     if group == "queue":
         if action == "watch":
             return queue_watch(store, a)
-        ctl.dispatch(store, parallel=a.parallel, once=a.once)
+        if action == "limit":
+            return ctl.queue_limit(store)
+        if a.parallel is not None:
+            print(f"cli-manager: queue work --parallel 已停用，本次的 {a.parallel} 被忽略。全局并发每轮按"
+                  f"「可用账户数 × {ctl.SLOTS_PER_ACCOUNT}」动态计算，任何会话都不能定死或压低；"
+                  "单任务多路用 task submit --parallel，单实例上限用 instance create --parallel（二者都不超过全局上限）",
+                  file=sys.stderr, flush=True)
+        try:
+            ctl.dispatch(store, once=a.once)
+        except ctl.QueueBusy as busy:
+            # Not a failure: the running worker schedules this session's tasks too.
+            print(f"cli-manager: {busy}", file=sys.stderr, flush=True)
+            return {"queue": "already_running", "dynamic_limit": busy.dynamic}
         if not a.once:
             notice(store, budget=5.0)
         return None
