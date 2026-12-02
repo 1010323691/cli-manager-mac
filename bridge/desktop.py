@@ -37,8 +37,7 @@ SCHEMA = 1
 
 
 def state_root():
-    configured = os.environ.get("CLI_MANAGER_STATE") or os.environ.get("CLI_DELEGATE_V2_STATE")
-    return Path(configured or "~/.cli-delegate-v2").expanduser().resolve()
+    return state_module.default_state_root()
 
 
 class SnapshotStore:

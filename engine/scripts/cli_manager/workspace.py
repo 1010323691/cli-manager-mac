@@ -20,7 +20,7 @@ from . import access
 from .store import DelegateError, digest, lock, write, write_json
 
 SKIP_NAMES = {".git", ".claude", ".codex", ".agents", ".ssh", ".aws", ".kube",
-              "node_modules", ".venv", "__pycache__", ".cache", ".cli-delegate-v2",
+              "node_modules", ".venv", "__pycache__", ".cache", ".cli-delegate-v2", ".cli-manager",
               ".mcp.json", ".credentials.json", "auth.json", ".netrc", ".npmrc", ".env"}
 SKIP_GLOBS = (".env.*", "*.pem", "*.key", "*.p12", "*.pfx", ".cli-manager-apply-*")
 COPY_EXCLUDES = [f":(exclude,icase,glob)**/{pattern}{suffix}"
@@ -498,7 +498,7 @@ def snapshot(repo: Path, work: Path, parent: str | None, *, include=(), force_al
 
 
 # Never brought into a workspace, even when the project ignores them.
-UNMOUNTABLE = {".git", ".claude", ".codex", ".agents", ".ssh", ".aws", ".kube", ".cli-delegate-v2",
+UNMOUNTABLE = {".git", ".claude", ".codex", ".agents", ".ssh", ".aws", ".kube", ".cli-delegate-v2", ".cli-manager",
                ".mcp.json", ".credentials.json", "auth.json", ".netrc", ".npmrc", ".env", ".gnupg"}
 UNMOUNTABLE_GLOBS = (".env.*", "*.pem", "*.key", "*.p12", "*.pfx", ".cli-manager-apply-*")
 
