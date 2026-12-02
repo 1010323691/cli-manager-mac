@@ -228,7 +228,24 @@ class CliTest(unittest.TestCase):
         repo, work = Path(attempt["repo"]), Path(attempt["work"])
         self.assertEqual((work / "model.glb").read_bytes(), content)
         self.assertEqual(workspace.snapshot(repo, work, attempt["base"]), attempt["base"])
-        obj.unlink()
+        for checkout_available in (True, False):
+            with self.subTest(checkout_available=checkout_available):
+                checkout = self.project / "model.glb"
+                checkout.write_bytes(content)
+                obj.write_bytes(content)
+                (work / "model.glb").write_text(pointer)
+
+                def prune(source, staged):
+                    if source == obj or not checkout_available:
+                        source.unlink()
+                    return False
+
+                with patch.object(workspace, "clone", side_effect=prune):
+                    missing = workspace.materialize_lfs(repo, work, self.project, attempt["base"])
+                self.assertEqual(missing, [] if checkout_available else ["model.glb"])
+                self.assertEqual((work / "model.glb").read_bytes(),
+                                 content if checkout_available else pointer.encode())
+        obj.unlink(missing_ok=True)
         (work / "model.glb").write_text(pointer)
         self.assertEqual(workspace.materialize_lfs(repo, work, self.project, attempt["base"]), ["model.glb"])
         self.assertEqual((work / "model.glb").read_text(), pointer)

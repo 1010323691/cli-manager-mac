@@ -110,6 +110,52 @@ time.sleep(10)
                             marker], env=dict(os.environ, CM_HEAVY_DIR=temp), check=True, timeout=8)
             self.assertTrue(marker.exists())
 
+    def test_command_table(self):
+        cases = [
+            ("npm --prefix frontend run test", "test"),
+            ("npm -w pkg test", "test"),
+            ("npm -C app run-script test", "test"),
+            ("npm --userconfig cfg t", "test"),
+            ("npm --workspace=p tst", "test"),
+            ("npm --prefix x run build", None),
+            ("npm --prefix web=dev test", "test"),
+            ("pnpm --package typescript dlx tsc", "test"),
+            ("pnpm --filter web exec vitest", "test"),
+            ("pnpm -F web x tsc", "test"),
+            ("env CI=1 pnpm --dir app test", "test"),
+            ("CI=1 yarn --cwd app test", "test"),
+            ("npx -p typescript tsc --noEmit", "test"),
+            ("pnpm -C app dlx --package typescript tsc", "test"),
+            ("npx --package=vitest echo", None),
+            ("zsh -lc 'cd app && npm -w web test'", "test"),
+            ("bash -lc 'ls | pnpm test'", "test"),
+            ("ls # ; blender", None),
+            ("echo a#b; ls", None),
+            ("echo a#b; blender", "blender"),
+            ("ls\n# vitest; blender\necho ok", None),
+            ("echo ok;# comment\nvitest", "test"),
+            (r"echo \#; blender", "blender"),
+            ("echo 'a;#' | ls", None),
+            ('echo "a && #" && ls', None),
+            (r"echo a\;blender", None),
+            ("ls # '$(blender)", None),
+        ]
+        for command, category in cases:
+            with self.subTest(command=command):
+                self.assertEqual(heavy.detect(command), category)
+
+    def test_wrapped_substitution_table(self):
+        for arg, literal in [
+            (r'"\$(literal)"', "$(literal)"), (r'"\`literal\`"', "`literal`"),
+            ("'$(x)'", "$(x)"), ('"$(whoami)"', None), ('"`x`"', None),
+            (r'"\\$(x)"', None), (r'\$(x)', None),
+        ]:
+            command = f"{heavy.ENTRY} --class test t -- vitest {arg}"
+            with self.subTest(arg=arg):
+                value = heavy.wrapped(command)
+                self.assertEqual(shlex.split(value) if value else None,
+                                 ["vitest", literal] if literal is not None else None)
+
     def test_package_manager_targets(self):
         for command in ("npm run test", "npm exec tsc -- --noEmit", "pnpm run test:unit", "yarn test"):
             self.assertEqual(heavy.detect(command), "test", command)

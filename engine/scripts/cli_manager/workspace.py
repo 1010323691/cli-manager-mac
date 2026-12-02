@@ -412,24 +412,27 @@ def materialize_lfs(repo, work, original, commit):
         obj = storage / "objects" / oid[:2] / oid[2:4] / oid
         mode = path.stat().st_mode
         for source in (obj, original / relative):
-            if source.resolve() != source or not source.is_file() or source.stat().st_size != int(match[2]):
-                continue
-            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-                staged = Path(temp) / "data"
-                try:
-                    cloned = clone(source, staged)
-                except OSError:
-                    cloned = False
-                if not cloned:
-                    staged.unlink(missing_ok=True)
-                    shutil.copyfile(source, staged, follow_symlinks=False)
-                if staged.is_symlink():
+            try:
+                if source.resolve() != source or not source.is_file() or source.stat().st_size != int(match[2]):
                     continue
-                with staged.open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() != oid:
+                with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+                    staged = Path(temp) / "data"
+                    try:
+                        cloned = clone(source, staged)
+                    except OSError:
+                        cloned = False
+                    if not cloned:
+                        staged.unlink(missing_ok=True)
+                        shutil.copyfile(source, staged, follow_symlinks=False)
+                    if staged.is_symlink():
                         continue
-                staged.chmod(stat.S_IMODE(mode))
-                staged.replace(path)
+                    with staged.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != oid:
+                            continue
+                    staged.chmod(stat.S_IMODE(mode))
+                    staged.replace(path)
+            except OSError:
+                continue
             manifest[relative] = [oid, blobs[relative], int(match[2]), path_stamp(path)]
             break
         else:

@@ -226,7 +226,7 @@ scripts/cm-heavy 全量类型检查 -- npx tsc --noEmit
 scripts/cm-heavy --status
 ```
 
-状态目录的 heavy 子目录保存锁与活动记录。状态列表中 holding 为持有者，waiting 为等待者。退出或终止包装进程后，监督进程向整个命令进程组发送 SIGTERM，组退出后释放名额，5 秒后仍有成员才发送 SIGKILL。显式指定类别时可省略标签，默认使用子命令程序名。各会话须共用 CLI_MANAGER_STATE 和同一套上限。尝试内只拿到 `CM_HEAVY_DIR`（指向该 heavy 子目录），不导出 `CLI_MANAGER_STATE`，避免子代理的命令读写真实状态库。审批按每段命令实际启动的程序识别重负载，引号内的 `&`、`$` 等按普通参数处理。
+状态目录的 heavy 子目录保存锁与活动记录。状态列表中 holding 为持有者，waiting 为等待者。退出或终止包装进程后，监督进程向整个命令进程组发送 SIGTERM，组退出后释放名额，5 秒后仍有成员才发送 SIGKILL。显式指定类别时可省略标签，默认使用子命令程序名。各会话须共用 CLI_MANAGER_STATE 和同一套上限。尝试内只拿到 `CM_HEAVY_DIR`（指向该 heavy 子目录），不导出 `CLI_MANAGER_STATE`，避免子代理的命令读写真实状态库。审批按每段命令实际启动的程序识别重负载，识别包管理器的带值选项，忽略从词首开始的 shell 注释。单引号内的命令替换标记以及双引号内经过反斜杠转义的标记按字面参数处理。遇到实际命令替换时，回退到原命令文本识别类别，不能据此确认已包装。
 
 在启动队列前设置环境变量。CM_HEAVY_GAME 默认 1，截图浏览器和 Electron 互斥。CM_HEAVY_TOTAL 默认 2，限制 game 和 blender 的总数。CM_HEAVY_TEST 默认 2，独立限制 vitest、tsc 等全量检查。三项均为正整数。CM_HEAVY_PATTERN_GAME、CM_HEAVY_PATTERN_BLENDER、CM_HEAVY_PATTERN_TEST 可分别替换类别识别正则，按上述顺序忽略大小写匹配。未知命令用 --class 指定。CM_ATTEMPT_NICE 默认 10，可设 0 至 19，尝试及后代继承优先级，已处于更低优先级时保留原值。
 

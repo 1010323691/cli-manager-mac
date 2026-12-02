@@ -40,40 +40,89 @@ def unwrap(command):
 
 def segments(command):
     """Simple commands split at unquoted control operators, or None when the text cannot be parsed."""
-    # Preserve raw quoting until after locating shell boundaries.
-    pieces = re.compile(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\.|\$\(|`|[;&|<>()\n]+|[^'"\\$;&|<>()`\n]+|.""", re.S)
-    parts, current = [], []
-    try:
-        for match in pieces.finditer(command):
-            raw = match.group()
-            if raw in ("'", '"', "$(", "`") or (raw.startswith('"') and re.search(r"\$\(|`", raw)):
+    parts, words, word = [], [], []
+    quote = ""
+    started = False
+    i = 0
+    while i < len(command):
+        char = command[i]
+        i += 1
+        if char == "\\" and quote != "'":
+            if i == len(command):
                 return None
-            if set(raw) <= OPERATORS | {"\n"}:
-                words = shlex.split("".join(current))
-                if words:
-                    parts.append(words)
-                current = []
+            following = command[i]
+            if not quote or following in '\\"$`\n':
+                i += 1
+                if following != "\n":
+                    word.append(following)
+                    started = True
+                continue
+        if quote != "'" and (char == "`" or (char == "$" and command.startswith("(", i))):
+            return None
+        if quote:
+            if char == quote:
+                quote = ""
             else:
-                current.append(raw)
-        current = shlex.split("".join(current))
-    except ValueError:
+                word.append(char)
+        elif char in ("'", '"'):
+            quote = char
+            started = True
+        elif char == "#" and not started:
+            newline = command.find("\n", i)
+            i = len(command) if newline < 0 else newline
+        elif char in OPERATORS or char in " \t\n":
+            if started:
+                words.append("".join(word))
+                word = []
+                started = False
+            if words and (char in OPERATORS or char == "\n"):
+                parts.append(words)
+                words = []
+        else:
+            word.append(char)
+            started = True
+    if quote:
         return None
-    if current:
-        parts.append(current)
+    if started:
+        words.append("".join(word))
+    if words:
+        parts.append(words)
     return parts
 
 
 def launched(words):
     """The words that name what a simple command runs: the program, and the script after a launcher."""
-    words = [w for w in words if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w)]
     named = []
     for index, word in enumerate(words):
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word, re.S):
+            continue
         named.append(os.path.basename(word))
         if named[-1] in {"npm", "pnpm", "yarn", "npx"}:
-            args = (arg for arg in words[index + 1:] if not arg.startswith("-"))
-            target = next(args, "")
-            if named[-1] != "npx" and target in {"run", "exec"}:
-                target = next(args, "")
+            manager = named[-1]
+            value_options = {
+                "npm": {"--prefix", "-C", "--workspace", "-w", "--userconfig", "--cache", "--registry"},
+                "pnpm": {"--filter", "-F", "--dir", "-C", "--package"},
+                "yarn": {"--cwd"},
+                "npx": {"-p", "--package"},
+            }[manager]
+            args = iter(words[index + 1:])
+
+            def operand():
+                for arg in args:
+                    if arg in value_options:
+                        next(args, None)
+                    elif not arg.startswith("-"):
+                        return arg
+                return ""
+
+            target = operand()
+            if manager != "npx":
+                if target in {"run", "run-script", "exec", "x", "dlx"}:
+                    if target in {"dlx", "exec"}:
+                        value_options.update(("-p", "--package"))
+                    target = operand()
+                elif manager == "npm" and target in {"t", "tst"}:
+                    target = "test"
             named.append(os.path.basename(target))
             break
         if os.path.basename(word) not in LAUNCHERS and not word.startswith("-"):
