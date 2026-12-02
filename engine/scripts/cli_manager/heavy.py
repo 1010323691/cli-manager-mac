@@ -139,13 +139,10 @@ def wrapped(command):
     if not child:
         return None
     if len(opts) in (2, 3) and opts[0] == "--class" and opts[1] in PATTERNS:
-        # The first launched word that names a heavy tool decides the pool; later arguments (electron.test.js) do not.
-        words, found = launched(child).split(), []
-        for end in range(1, len(words) + 1):
-            found = classes(" ".join(words[:end]))
-            if found:
-                break
-        if found and opts[1] not in found:
+        # The most restrictive class named anywhere decides the pool (PATTERNS order: game, blender, test), so no
+        # argument order can move a browser into a looser pool. A false match only costs waiting for the game lock.
+        found = classes(launched(child))
+        if found and opts[1] != found[0]:
             return None
     elif len(opts) != 1 or not infer(" ".join(child)):
         return None

@@ -110,13 +110,13 @@ time.sleep(10)
                             marker], env=dict(os.environ, CM_HEAVY_DIR=temp), check=True, timeout=8)
             self.assertTrue(marker.exists())
 
-    def test_explicit_class_accepts_any_matching_launcher(self):
-        for child in ("npm test -- electron.test.js", "pnpm exec vitest chrome.spec.ts", "npx vitest run electron.test.js"):
+    def test_explicit_class_takes_most_restrictive_match(self):
+        for child in ("npx vitest run", "pnpm exec vitest unit.spec.ts"):
             self.assertEqual(heavy.wrapped(f"{heavy.ENTRY} --class test t -- {child}"), child, child)
-        self.assertIsNone(heavy.wrapped(f"{heavy.ENTRY} --class test t -- npx electron ."))
-        self.assertIsNone(heavy.wrapped(f"{heavy.ENTRY} --class test t -- npm exec playwright -- test"))
-        self.assertEqual(heavy.wrapped(f"{heavy.ENTRY} --class game t -- npm exec playwright -- test"),
-                         "npm exec playwright -- test")
+        for child in ("npm exec playwright -- test", "npm --prefix ./test exec -- playwright test",
+                      "npm test -- electron.test.js", "npx electron ."):
+            self.assertIsNone(heavy.wrapped(f"{heavy.ENTRY} --class test t -- {child}"), child)
+            self.assertEqual(heavy.wrapped(f"{heavy.ENTRY} --class game t -- {child}"), child, child)
 
     def test_command_table(self):
         cases = [
@@ -181,8 +181,11 @@ time.sleep(10)
 
     def test_explicit_class_ignores_filename(self):
         for label in ("", "check "):
+            # A filename naming a game tool now requires the game pool (most restrictive wins).
             command = f"{heavy.ENTRY} --class test {label}-- npx vitest run electron.test.js"
-            self.assertEqual(heavy.wrapped(command), "npx vitest run electron.test.js")
+            self.assertIsNone(heavy.wrapped(command))
+            self.assertEqual(heavy.wrapped(command.replace("--class test", "--class game")),
+                             "npx vitest run electron.test.js")
         with tempfile.TemporaryDirectory() as temp:
             job = subprocess.run([heavy.ENTRY, "--class", "test", "--", "/bin/echo", "electron.test.js"],
                                  env=dict(os.environ, CM_HEAVY_DIR=temp), capture_output=True, check=True)
