@@ -170,7 +170,7 @@ def environment(store, instance, attempt=None):
     env = {key: os.environ[key] for key in CLI_ENV if key in os.environ}
     if attempt:
         env.update({k: v for k, v in os.environ.items() if k.startswith("CM_HEAVY_")})
-        env["CLI_MANAGER_STATE"] = str(store.root)
+        env["CM_HEAVY_DIR"] = str(store.root / "heavy")
     env.update(HOME=str(home), TMPDIR=str(tmp), XDG_CACHE_HOME=str(cache),
                XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0",
@@ -784,7 +784,7 @@ class CodexGate:
                         self.settle(request, "deny", "floor")
                         return self.refuse(method, payload, "凭据访问", "安全底线禁止读写凭据路径。")
                     display = {**display, "command": inner, "paths": paths}
-                elif heavy.infer(command):
+                elif heavy.detect(command):
                     self.settle(request, "deny", "heavy")
                     self.event("approval_heavy_denied", **audit)
                     return self.refuse(method, payload, "重负载命令",

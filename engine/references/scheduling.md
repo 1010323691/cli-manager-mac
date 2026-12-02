@@ -226,7 +226,7 @@ scripts/cm-heavy 全量类型检查 -- npx tsc --noEmit
 scripts/cm-heavy --status
 ```
 
-状态目录的 heavy 子目录保存锁与活动记录。状态列表中 holding 为持有者，waiting 为等待者。退出或终止包装进程后，监督进程清理命令进程组并释放名额。各会话须共用 CLI_MANAGER_STATE 和同一套上限。
+状态目录的 heavy 子目录保存锁与活动记录。状态列表中 holding 为持有者，waiting 为等待者。退出或终止包装进程后，监督进程先发 SIGTERM、5 秒后再结束命令进程组并释放名额。各会话须共用 CLI_MANAGER_STATE 和同一套上限。尝试内只拿到 `CM_HEAVY_DIR`（指向该 heavy 子目录），不导出 `CLI_MANAGER_STATE`，避免子代理的命令读写真实状态库。审批按每段命令实际启动的程序识别重负载，引号内的 `&`、`$` 等按普通参数处理。
 
 在启动队列前设置环境变量。CM_HEAVY_GAME 默认 1，截图浏览器和 Electron 互斥。CM_HEAVY_TOTAL 默认 2，限制 game 和 blender 的总数。CM_HEAVY_TEST 默认 2，独立限制 vitest、tsc 等全量检查。三项均为正整数。CM_HEAVY_PATTERN_GAME、CM_HEAVY_PATTERN_BLENDER、CM_HEAVY_PATTERN_TEST 可分别替换类别识别正则，按上述顺序忽略大小写匹配。未知命令用 --class 指定。CM_ATTEMPT_NICE 默认 10，可设 0 至 19，尝试及后代继承优先级，已处于更低优先级时保留原值。
 
@@ -248,5 +248,5 @@ task submit --heavy-policy 默认为 enforce。在 Codex 智能审批中，未�
 
 - `queue watch --since 0` 返回当前结果和事件序号 `since`，下一次传回该序号即可跳过没有新事件的结束任务。待处理审批持续显示到决策完成。省略游标沿用快照模式。
 - 直接引擎和规划会话支持 `task resume --all-interrupted [--note 说明] [--limit N]`。规划会话只恢复归属自己的任务。按任务登记顺序恢复，默认不限数量，限制仅计成功入队项。结果的 `skipped` 列出无法原生续跑的原因。
-- 原生续跑明确被原实例阻塞或已排队 60 秒时，`task status` 提供 `handoff_hint`。可继续等，也可按 `task handoff prepare` 的素材撰写简报再执行 `task handoff start`。目标和能力授权检查沿用交接流程。
+- 原生续跑明确被原实例阻塞（`blocked_by: eligible_instance`）时，`task status` 提供 `handoff_hint`；只因全局槽位或额度排队不算。可继续等，也可按 `task handoff prepare` 的素材撰写简报再执行 `task handoff start`。目标和能力授权检查沿用交接流程。
 - Codex 智能档可在提交时重复指定 `--auto-allow 'python3 tools/render.py --frame [0-9]+'`，默认无规则。完整匹配且工作目录、脚本与命令参数路径均在工作树内时，控制器将脚本审查大小上限从 256 KiB 提高到 4 MiB；安全底线和脚本内容检查继续生效。支持简单的 python3、node、bash 调用，命中时审计事件为 `approval_rule_allowed`。

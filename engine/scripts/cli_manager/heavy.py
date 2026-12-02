@@ -22,18 +22,75 @@ def infer(command):
             return name
 
 
-def wrapped(command):
-    # Approve only a single literal invocation. Shell control operators can start
-    # another workload outside the pool.
-    shell = re.fullmatch(r"(?:/bin/)?(?:zsh|bash|sh) -l?c '([^']*)'", command)
-    if shell:
-        command = shell[1]
-    if re.search(r"[;&|<>$`\n()]", command):
+OPERATORS = set(";&|<>()")
+LAUNCHERS = {"node", "npx", "npm", "pnpm", "yarn", "bunx", "python", "python3", "uv", "env", "bash", "sh", "zsh"}
+
+
+def unwrap(command):
+    """The command a Codex `/bin/zsh -lc '...'` display stands for (quotes spliced as '"'"' are undone)."""
+    try:
+        outer = shlex.split(command)
+    except ValueError:
+        return command
+    if len(outer) == 3 and re.fullmatch(r"(?:/bin/)?(?:zsh|bash|sh)", outer[0]) and outer[1] in ("-c", "-lc"):
+        return outer[2]
+    return command
+
+
+def segments(command):
+    """Simple commands split at unquoted control operators, or None when the text cannot be parsed."""
+    if "`" in command or "$(" in command:
         return None
     try:
-        words = shlex.split(command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
     except ValueError:
         return None
+    parts, current = [], []
+    for token in tokens:
+        if token and set(token) <= OPERATORS:
+            if current:
+                parts.append(current)
+            current = []
+        else:
+            current.append(token)
+    if current:
+        parts.append(current)
+    return parts
+
+
+def launched(words):
+    """The words that name what a simple command runs: the program, and the script after a launcher."""
+    words = [w for w in words if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w)]
+    named = []
+    for word in words:
+        named.append(os.path.basename(word))
+        if os.path.basename(word) not in LAUNCHERS and not word.startswith("-"):
+            break
+    return " ".join(named)
+
+
+def detect(command):
+    """Heavy class of anything the command would launch (None when it launches nothing heavy)."""
+    parts = segments(unwrap(command))
+    if parts is None:
+        return infer(command)
+    for words in parts:
+        # A pool invocation that failed `wrapped` (bad form, wrong class) still launches its child.
+        found = infer(" ".join(words) if words and words[0] == str(ENTRY) else launched(words))
+        if found:
+            return found
+    return None
+
+
+def wrapped(command):
+    # Approve only a single invocation of the pool entry: unquoted control operators could start
+    # another workload outside the pool. Quoted '&', '$' and the like stay ordinary arguments.
+    parts = segments(unwrap(command))
+    if not parts or len(parts) != 1:
+        return None
+    words = parts[0]
     if not words or words[0] != str(ENTRY) or "--" not in words:
         return None
     split = words.index("--")
@@ -68,9 +125,13 @@ def main(argv=None):
     parser.add_argument("label", nargs="?")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    # Attempts get CM_HEAVY_DIR only: exporting the controller state into an attempt would let its
+    # commands reach the live queue database.
+    pool = os.getenv("CM_HEAVY_DIR")
     root = Path(os.getenv("CLI_MANAGER_STATE") or "~/.cli-delegate-v2").expanduser()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = root / "heavy"
+    if not pool:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = Path(pool).expanduser() if pool else root / "heavy"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / "pool.lock").open("a") as gate:
         if args.status:
@@ -137,10 +198,21 @@ def main(argv=None):
             return 143
         finally:
             if child:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                # Let browsers and Blender close their profiles and files before the hard stop.
+                for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, None)):
+                    try:
+                        os.killpg(child.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    if grace is None:
+                        break
+                    deadline = time.monotonic() + grace
+                    while child.poll() is None and time.monotonic() < deadline:
+                        time.sleep(.05)
+                    try:
+                        os.killpg(child.pid, 0)
+                    except ProcessLookupError:
+                        break
                 child.wait()
             if record:
                 record.close()

@@ -1199,7 +1199,8 @@ def capture_result(store, task, attempt, result):
     try:
         artifacts.extend(collect_artifacts(store, task, attempt))
     except (DelegateError, OSError, ValueError) as error:
-        validation_issue = f"产物收集失败：{error}"
+        issue = f"产物收集失败：{error}"
+        validation_issue = f"{validation_issue}；{issue}" if validation_issue else issue
     for index, generated in enumerate(result.get("generated") or [], 1):
         # Built-in image generation inside a code task: keep a controller-owned copy for review
         # and note where the worker placed the image.
@@ -1408,7 +1409,7 @@ def requeue(store, name, *, native, note, interrupted_only=False):
                 raise DelegateError("原生续跑要求依赖版本一致")
             if not Path(attempt.get("work", "/nonexistent")).is_dir():
                 raise DelegateError("原任务工作目录不存在")
-        task.update(state="queued", native_resume=native, resume_queued_at=time.time(), blocked_by=None,
+        task.update(state="queued", native_resume=native, blocked_by=None,
                     continue_note=note or task.get("continue_note"),
                     handoff=task.get("handoff"),
                     target=attempt["instance"] if native else (task.get("handoff") or {}).get("target"), review_candidate=None, report=None)
@@ -1498,8 +1499,8 @@ def decide(store, name, request_id, action, answers, message, always=False):
 def waiting_resume(task):
     if task["state"] != "queued" or not task.get("native_resume"):
         return False
-    queued_at = task.get("resume_queued_at")
-    return task.get("blocked_by") == "eligible_instance" or (queued_at is not None and time.time() - queued_at >= 60)
+    # Only a busy original instance justifies leaving the native session; a full queue does not.
+    return task.get("blocked_by") == "eligible_instance"
 
 
 def prepare_handoff(store, name):

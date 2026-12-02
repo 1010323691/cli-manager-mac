@@ -80,6 +80,30 @@ class HeavyTest(unittest.TestCase):
         with patch.dict(os.environ, CM_HEAVY_PATTERN_GAME="render-scene"):
             self.assertEqual(heavy.infer("render-scene"), "game")
 
+    def test_wrapped_codex_display(self):
+        query = f"{heavy.ENTRY} --class game shot -- node assets/scripts/game_shot.mjs --query 'q=ultra&dpr=1' --out \"$PWD/x\""
+        display = "/bin/zsh -lc '" + query.replace("'", "'\"'\"'") + "'"
+        self.assertIn("q=ultra&dpr=1", heavy.wrapped(display))
+        self.assertIsNone(heavy.wrapped(f"/bin/zsh -lc '{heavy.ENTRY} shot -- node game_shot.mjs && node game_shot.mjs'"))
+        self.assertIsNone(heavy.wrapped(f"{heavy.ENTRY} shot -- node game_shot.mjs $(touch x)"))
+
+    def test_detect_launched_program(self):
+        for command, category in [("/bin/zsh -lc 'ls desktop/node_modules/electron'", None),
+                                  ("rg -n playwright docs", None),
+                                  ("/bin/zsh -lc 'cd work && env TMPDIR=t node assets/scripts/game_shot.mjs --port 5'", "game"),
+                                  ("npx vitest run", "test"), ("/Applications/Blender.app/Contents/MacOS/Blender -b", "blender")]:
+            self.assertEqual(heavy.detect(command), category, command)
+
+    def test_attempt_env_has_pool_not_state(self):
+        from cli_manager.store import Store
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "state"
+            store = Store(root)
+            with patch.dict(os.environ, CLI_MANAGER_STATE=str(root)):
+                env = backend.environment(store, {"id": "inst", "provider": "codex"}, {"id": "attempt-1", "instance": "inst"})
+            self.assertNotIn("CLI_MANAGER_STATE", env)
+            self.assertEqual(env["CM_HEAVY_DIR"], str(store.root / "heavy"))
+
     def test_smart_approval(self):
         gate = backend.CodexGate.__new__(backend.CodexGate)
         gate.capabilities = {"access": "smart"}
