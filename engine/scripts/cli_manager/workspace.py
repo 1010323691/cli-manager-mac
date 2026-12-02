@@ -847,7 +847,26 @@ def origin(task: dict):
     return root
 
 
-def plan_application(task: dict, attempt: dict, paths: list[str]):
+def merge_file(parent, actual, before, after):
+    if not all(item and item["type"] == "file" for item in (actual, before, after)):
+        raise DelegateError("路径类型变化，无法自动合并")
+    with tempfile.TemporaryDirectory(dir=parent) as tmp:
+        for label, item in zip(("current", "base", "approved"), (actual, before, after)):
+            (Path(tmp) / label).write_bytes(base64.b64decode(item["data"]))
+        result = subprocess.run(["git", "merge-file", "-p", "--diff3", "current", "base", "approved"],
+                                cwd=tmp, env=GIT_ENV, capture_output=True, timeout=120)
+    if result.returncode:
+        blocks = re.findall(rb"^<<<<<<< current$.*?^>>>>>>> approved$", result.stdout, re.M | re.S)
+        raise DelegateError("\n".join(block.decode(errors="replace") for block in blocks)
+                            or result.stderr.decode(errors="replace") or "无法合并文件")
+    if len(result.stdout) > 64 * 1024 * 1024:
+        raise DelegateError("合并后文件超过 64 MiB")
+    return {**after, "data": base64.b64encode(result.stdout).decode(),
+            "executable": actual["executable"] if before["executable"] == after["executable"]
+                          else after["executable"]}
+
+
+def plan_application(task: dict, attempt: dict, paths: list[str], *, merge=False):
     root, repo = origin(task), Path(attempt["repo"])
     staged = set()
     if task["baseline"]["git"]:
@@ -902,7 +921,15 @@ def plan_application(task: dict, attempt: dict, paths: list[str]):
         else:
             index_now = git(root, "ls-files", "--stage", "-z", "--", ":(literal)" + path).hex()
             changed_index = index_now != captured_stage.get(path)
-        if changed_index or actual != before:
+        if merge and not changed_index and actual != before:
+            if actual == after:
+                continue
+            try:
+                after = merge_file(repo.parent, actual, before, after)
+            except DelegateError as error:
+                conflicts.append({"path": path, "reason": str(error)})
+                continue
+        elif changed_index or actual != before:
             conflicts.append({"path": path, "reason": "原路径有暂存修改、工作目录改动或内容漂移"})
         rows.append({"path": path, "before": actual, "after": after, "before_mode": original_mode})
     return rows, conflicts

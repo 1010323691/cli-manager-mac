@@ -21,6 +21,7 @@ python3 "$R" queue work
 | `--model`、`--effort` | Codex 默认选择该实例模型列表中版本最新的 Sol，思考强度为 `medium`。两个参数可单独指定，只覆盖对应默认值。实例须支持最终组合才会派发。Claude 使用自身默认，显式参数按其别名和强度检查 |
 | `--handoff-to` | 可重复给预授权接手的实例。交接手续见 [续跑与交接](handoff.md) |
 | `--depends-on` | 可重复给已存在的同项目上游任务 ID。上游审核通过后，下游可以派发 |
+| `--allow-path` | 可重复，限定补丁允许交付的根相对 glob。默认不限。越界路径会触发退回修改，见 [交付范围](review-and-apply.md#兄弟任务与交付范围) |
 | `--include` | 可重复给 Git 根目录相对文件路径，把指定的未提交内容纳入基线。文件处理及工作目录见 [审核与应用](review-and-apply.md#工作目录与基线) |
 | `--access` | Codex 任务的能力档位，默认 `smart`，见 [能力档位](#能力档位)。`open` 把越界请求全部送主会话，`sandbox` 为封闭沙箱，`full` 需要 `--confirm-full` 并由用户在交互式终端输入确认 |
 | `--network` | `on`（默认，外网和本机回环）、`loopback`（只允许 127.0.0.1 / localhost）、`off`。`sandbox` 档强制 `off` |

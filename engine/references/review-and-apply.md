@@ -18,9 +18,9 @@ python3 "$R" task status patch
 python3 "$R" task review approve patch --revision "$REPORT_REVISION"
 ```
 
-1. `task status` 返回尝试和 `report_path`、`summary_path`、`patch_path`。核对报告中子代理自述、变更路径、检查点提交、依赖版本、验证结果及实际补丁。报告的 `capabilities` 是这次尝试实际生效的档位、网络和读写目录，`approvals` 按顺序列出本次尝试所有运行（含续跑前）的每条越界请求：命令、路径、网络目标、结果，以及由谁决定（`planner` 主会话、`floor` 安全底线、`repeat` 重复请求、`smart` 智能档按例行请求自动批准、`auto` full 档自动批准、`timeout` 到期）。代码任务里用自带生图产生的图片列在 `artifacts`（`kind` 为 `generated_image`），`path` 是控制器保存的副本，`copies` 是子代理放在工作树改动路径或 `--write-dir` 里的同内容文件。取当前报告文件的完整 `revision` 作为审核参数。
+1. `task status` 返回尝试和 `report_path`、`summary_path`、`patch_path`。核对报告中子代理自述、变更路径、检查点提交、依赖版本、验证结果及实际补丁。报告的 `capabilities` 是这次尝试实际生效的档位、网络和读写目录，`approvals` 按顺序列出本次尝试所有运行（含续跑前）的每条越界请求：命令、路径、网络目标、结果，以及由谁决定（`planner` 主会话、`floor` 安全底线、`repeat` 重复请求、`smart` 智能档按例行请求自动批准、`auto` full 档自动批准、`timeout` 到期）。代码任务里用自带生图产生的图片列在 `artifacts`（`kind` 为 `generated_image`），`path` 是控制器保存的副本，`copies` 是子代理放在工作树改动路径或 `--write-dir` 里的同内容文件。需要锁定审核版本时，传入报告的完整 `revision`。
 2. `approve` 验证报告和补丁摘要，再运行提交时指定的 `--verify`。验证用临时副本和本机 Codex 沙箱，与任务的能力档位无关：它始终禁网，副本里没有被忽略的内容，依赖 `node_modules` 的检查应由子代理在任务中运行并写入报告。控制器优先使用已登记的第一个 Codex 实例所配置的 CLI，否则从 `PATH` 查找。验证环境使用临时主目录。返回结果的 `approved` 才是应用或生图导出所用的摘要。`approved` 状态只表示审核通过，原项目尚未改动；不打算应用时用 `task cancel` 放弃。即使未配置验证，报告也会加入 `not_configured` 后生成审核版本。
-3. 验证失败时查看 `review_candidate` 和最新报告的 `verification`，任务不会进入已批准状态。命令退出成功只表示这次审核操作返回了结果，仍需检查 `state` 与 `approved`。缺少有效结构化报告时先补齐。选择退回修改时，指定当前报告版本和 `--note`，再用 [续跑或重试](handoff.md#续跑重试和等待额度) 继续。
+3. 验证失败时查看 `review_candidate` 和最新报告的 `verification`，任务不会进入已批准状态。命令退出成功只表示这次审核操作返回了结果，仍需检查 `state` 与 `approved`。缺少有效结构化报告时先补齐。选择退回修改时，提供 `--note`，再用 [续跑或重试](handoff.md#续跑重试和等待额度) 继续。
 
 ```bash
 python3 "$R" task review request-changes patch --revision "$CURRENT_REVISION" --note '补充测试并核对边界条件'
@@ -67,3 +67,13 @@ python3 "$R" task cleanup patch --confirm
 缺少可用的同卷 APFS 来源时保留指针，尝试报告的 `lfs_missing` 列出路径。
 快照用指针记录内容一致的已物化文件。审查报告和截图的留存方式见
 [收集任务产物](scheduling.md#收集任务产物)。
+
+## 兄弟任务与交付范围
+
+提交时可重复指定 `--allow-path 'src/**/*.ts'`。模式以仓库根（非 Git 项目以项目根）为起点，使用 Git glob 语法。省略时不限路径。越界的成功交付进入 `changes_requested`，报告列出每个越界路径，续跑修正后重新审核。报告同时提示超过 100 个变更路径、至少 20 个二进制补丁、LFS 指针替换为普通内容，这些提示供审核者判断。
+
+`task review approve|request-changes` 省略 `--revision` 时在任务锁内选择最新审核候选或原报告。显式提供摘要仍可锁定版本。输出中的 `report` 是原始报告摘要，`approved` 是加入验证结果后的审核版本。
+
+`task apply ID --revision "$APPROVED" --merge` 在独立临时文件中用任务基线合并漂移的文本。全部路径通过检查后才通过应用日志写回。暂存冲突、类型冲突和无法合并的二进制仍会阻止应用。退出码 1 的结果列出路径，文本冲突附三方区块。原有 `--apply` 和 `--check` 继续严格检查漂移。
+
+手工解决并核对全部路径后可运行 `task apply ID --revision "$APPROVED" --record-applied`。这条命令记录操作者对该版本已交付的确认，不会验证手工合并的内容。旧任务也能使用这些命令。

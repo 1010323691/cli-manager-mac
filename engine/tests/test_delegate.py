@@ -148,6 +148,12 @@ class CliTest(unittest.TestCase):
         self.addCleanup(self.kill_workers)
 
     def kill_workers(self):
+        # A detached fixture supervisor publishes its pid after queue --once returns.
+        deadline = time.monotonic() + 3
+        while any(a["state"] == "starting" and not a.get("pid") for a in self.store.rows("attempts")):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.02)
         for attempt in self.store.rows("attempts"):
             if attempt["state"] in controller.ACTIVE and attempt.get("pid"):
                 controller.stop_group(attempt["pid"], signal.SIGKILL)
@@ -664,6 +670,77 @@ delegate.submit(Store(), delegate.parse(sys.argv[1:]))
         for task in recovered:
             self.assertEqual([event["type"] for event in self.store.events(task["id"], 0)], ["submitted"])
 
+    def test_merge_and_manual_record(self):
+        self.register("worker", "claude", "worker@example.invalid")
+        target = self.project / "change.txt"
+        base = "first\nmiddle\nlast\n"
+        target.write_text(base)
+        self.git("commit", "-qam", "multiline")
+        self.submit("merge", "worker", "replace-line change.txt last delivered")
+        self.launch()
+        self.wait("merge", {"review"})
+        revision = self.cli("task", "review", "approve", "merge")["approved"]
+        args = ("task", "apply", "merge", "--revision", revision, "--merge")
+        conflicting = base.replace("last", "other")
+        target.write_text(conflicting)
+        preview = self.cli(*args, code=1)
+        self.assertEqual(preview["conflicts"][0]["path"], "change.txt")
+        self.assertIn("<<<<<<< current", preview["conflicts"][0]["reason"])
+        self.assertEqual(target.read_text(), conflicting)
+        target.write_text(base.replace("first", "sibling"))
+        self.assertEqual(self.cli(*args)["state"], "applied")
+        self.assertEqual(target.read_text(), "sibling\nmiddle\ndelivered\n")
+        self.submit("manual", "worker", "edit untouched.txt reviewed")
+        self.launch()
+        self.wait("manual", {"review"})
+        revision = self.cli("task", "review", "approve", "manual")["approved"]
+        manual = self.project / "untouched.txt"
+        manual.write_text("reviewed with manual resolution\n")
+        for _ in range(2):
+            self.assertEqual(self.cli("task", "apply", "manual", "--revision", revision,
+                                      "--record-applied")["state"], "applied")
+        self.assertEqual(manual.read_text(), "reviewed with manual resolution\n")
+
+    def test_request_changes_uses_current_report(self):
+        self.register("worker", "claude", "worker@example.invalid")
+        self.submit("revision", "worker", "edit change.txt draft")
+        self.launch()
+        original = self.wait("revision", {"review"})
+        decision = self.cli("task", "review", "request-changes", "revision", "--note", "请补充")
+        self.assertEqual(decision["state"], "changes_requested")
+        self.assertEqual(decision["report"], original["report"])
+        self.assertIsNone(decision["approved"])
+
+    def test_scope_rejects_delivery(self):
+        self.register("worker", "claude", "worker@example.invalid")
+        self.submit("scope", "worker", "edit change.txt allowed\nedit untouched.txt outside",
+                    "--allow-path", "change.*", "--allow-path", "assets/**")
+        self.launch()
+        result = self.wait("scope", {"changes_requested"})
+        report = json.loads(Path(result["report_path"]).read_text())
+        self.assertEqual(report["outside_scope"], ["untouched.txt"])
+        self.cli("task", "review", "approve", "scope", code=2)
+
+    def test_delivery_warnings(self):
+        pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "0" * 64 + "\nsize 3\n"
+        target = self.project / "asset"
+        target.write_text(pointer)
+        self.git("add", "asset")
+        self.git("commit", "-qm", "pointer")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        target.write_bytes(b"\x00ab")
+        paths = ["asset"]
+        for i in range(100):
+            path = f"model-{i}"
+            (self.project / path).write_bytes(b"\x00ab")
+            paths.append(path)
+        self.git("add", ".")
+        self.git("commit", "-qm", "assets")
+        warnings = controller.delivery_warnings(self.project, base, "HEAD", paths,
+                                                self.git("diff", "--binary", base, "HEAD"))
+        self.assertEqual(len(warnings), 3)
+        self.assertIn("asset", warnings[-1])
+
     def test_non_git_drift_and_recovery(self):
         self.register("claude1", "claude", "claude@example.invalid")
         project = self.root / "notes"
@@ -1052,9 +1129,10 @@ workspace.apply_application(root, rows, journal, "approved")
                 workspace.apply_application(self.project, rows, journal_path, "approved")
         self.assertNotEqual(source.stat().st_ino, inode)
         permissions = source.stat().st_mode & 0o777
-        source.chmod(0o600)
+        changed_permissions = permissions ^ 0o040
+        source.chmod(changed_permissions)
         self.assertEqual(recover(self.project, json.loads(journal_path.read_text()), journal_path), [source.name])
-        self.assertEqual(source.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(source.stat().st_mode & 0o777, changed_permissions)
         self.assertEqual(source.read_bytes(), b"task result\n")
         source.chmod(permissions)
         self.assertEqual(recover(self.project, json.loads(journal_path.read_text()), journal_path), [])

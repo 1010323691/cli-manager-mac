@@ -91,6 +91,10 @@ def submit(store, a):
                              "write_dirs": [str(item) for item in a.write_dir],
                              "image": {"on": True, "off": False, None: None}[a.image],
                              "confirm_full": a.confirm_full}}
+    if a.allow_path:
+        if any(not pat or Path(pat).is_absolute() or ".." in Path(pat).parts for pat in a.allow_path):
+            raise DelegateError("--allow-path 需要项目根相对 glob")
+        spec["allow_paths"] = a.allow_path
     if a.heavy_policy != "enforce":
         spec["heavy_policy"] = a.heavy_policy
     config = store.root / "config.json"
@@ -273,6 +277,7 @@ def parse(argv=None):
     add.add_argument("--write-dir", type=absolute, action="append", default=[], help="追加可写目录（绝对路径），可重复")
     add.add_argument("--image", choices=("on", "off"), help="Codex 自带生图，默认 on；sandbox 档关闭")
     add.add_argument("--confirm-full", action="store_true")
+    add.add_argument("--allow-path", action="append", help="允许交付的根相对 Git glob，可重复")
     add.add_argument("--artifact-dir", action="append", help="保留匹配的工作树相对目录，可重复")
     add.add_argument("--keep-open", action="store_true",
                      help="只读审查正常结束后停在 review，便于在原会话追问；结论由 task review approve 确认")
@@ -310,13 +315,13 @@ def parse(argv=None):
     reviews = commands(tasks.add_parser("review"), 2)
     for operation in ("approve", "request-changes"):
         review = add_id(reviews, operation)
-        review.add_argument("--revision", required=True)
+        review.add_argument("--revision", help="默认使用当前报告")
         review.add_argument("--note")
 
     apply = add_id(tasks, "apply")
     apply.add_argument("--revision")
     modes = apply.add_mutually_exclusive_group(required=True)
-    for mode in ("check", "apply", "recover", "integrate", "record-integration"):
+    for mode in ("check", "apply", "merge", "record-applied", "recover", "integrate", "record-integration"):
         modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
     clean = tasks.add_parser("cleanup")
     clean.add_argument("id", nargs="?", type=identifier)
@@ -422,7 +427,8 @@ def run(store, a):
                                  a.model, a.effort, authorize_access=a.authorize_access,
                                  confirm_full=a.confirm_full)
     if action == "review":
-        return ctl.review(store, a.id, a.command_2, a.revision, a.note)
+        task = ctl.review(store, a.id, a.command_2, a.revision, a.note)
+        return {**task, "revision_help": "report 为原始报告摘要，approved 为含审核验证结果的版本摘要，应用时使用 approved"}
     if action == "apply":
         if a.mode != "recover" and not a.revision:
             raise DelegateError("--revision 需要提供已审核版本")

@@ -1113,6 +1113,36 @@ def collect_artifacts(store, task, attempt):
     return [records[key] for key in sorted(records)]
 
 
+def delivery_warnings(repo, base, commit, paths, patch):
+    warnings = []
+    if len(paths) > 100:
+        warnings.append(f"变更文件数 {len(paths)} 超过 100")
+    binaries = patch.count(b"\nGIT binary patch\n")
+    if binaries >= 20:
+        warnings.append(f"涉及 {binaries} 个二进制文件")
+    if not paths:
+        return warnings
+    # Query sizes in one batch. Only small preimages can be LFS pointers.
+    records = workspace.git(repo, "diff", "--raw", "--no-abbrev", "--no-renames", "-z",
+                            "--diff-filter=M", base, commit).split(b"\0")
+    candidates = []
+    for header, path in zip(records[::2], records[1::2]):
+        old_mode, new_mode, old_oid, new_oid, _ = header.split()
+        if old_mode.startswith(b":100") and new_mode.startswith(b"100"):
+            candidates.append((old_oid, new_oid, os.fsdecode(path)))
+    if candidates:
+        sizes = workspace.git(repo, "cat-file", "--batch-check=%(objectsize)",
+                              inp=b"".join(old + b"\n" for old, _, _ in candidates)).splitlines()
+        for (old, new, path), size in zip(candidates, sizes):
+            if int(size) > 1024 or not workspace.LFS_POINTER.fullmatch(
+                    workspace.git(repo, "cat-file", "blob", old.decode())):
+                continue
+            if (int(workspace.git(repo, "cat-file", "-s", new.decode())) > 1024
+                    or not workspace.LFS_POINTER.fullmatch(workspace.git(repo, "cat-file", "blob", new.decode()))):
+                warnings.append(f"LFS 指针被真实内容替换：{path}")
+    return warnings
+
+
 def capture_result(store, task, attempt, result):
     paths, patch, artifacts = [], b"", []
     validation_issue = None
@@ -1123,11 +1153,17 @@ def capture_result(store, task, attempt, result):
             workspace.git(repo, "update-ref", "refs/heads/checkpoint", commit)
             attempt.update(checkpoint=commit, checkpoint_tree=workspace.text(repo, "rev-parse", commit + "^{tree}"))
             paths = workspace.changes(attempt, commit)
+            patterns = task.get("allow_paths", [])
+            if patterns:
+                excluded = [":(top,exclude,glob)" + pattern for pattern in patterns]
+                attempt["outside_scope"] = workspace.names(workspace.git(
+                    repo, "diff", "--no-renames", "--name-only", "-z", attempt["base"], commit, "--", *excluded))
             for path in paths:
                 value = workspace.tree_entry(repo, commit, path)
                 if value and value["type"] != "directory":
                     workspace.entry(work, path)
             patch = workspace.git(repo, "diff", "--no-renames", "--binary", attempt["base"], commit)
+            attempt["delivery_warnings"] = delivery_warnings(repo, attempt["base"], commit, paths, patch)
             if task["kind"] == "review" and paths:
                 raise DelegateError("只读任务产生工作树改动")
         except (DelegateError, OSError, subprocess.SubprocessError) as error:
@@ -1184,6 +1220,10 @@ def finish(store, task, attempt, result, prepared=None):
     elif code == "ok" and not validate_report(result):
         code = "needs_report"
     state = {"ok": "review", "quota": "waiting_quota"}.get(code, code)
+    outside = attempt.get("outside_scope", [])
+    if outside and state == "review":
+        state = "changes_requested"
+        task["continue_note"] = "请移除允许范围外的改动：" + "、".join(outside)
     attempt.update(state=state, outcome=code, paths=paths)
     if code == "auth" or result.get("quota"):
         instance = store.get("instances", attempt["instance"], required=False)
@@ -1221,6 +1261,7 @@ def finish(store, task, attempt, result, prepared=None):
               "work": attempt.get("work"), "commit": attempt.get("checkpoint"),
               "dependencies": attempt["revisions"], "artifacts": artifacts, "lfs_missing": attempt.get("lfs_missing", []),
               "patch_sha256": hashlib.sha256(patch).hexdigest()}
+    report.update(outside_scope=outside, delivery_warnings=attempt.get("delivery_warnings", []))
     if attempt.get("capabilities"):
         # Tasks from before capability tiers keep their original report shape.
         report["capabilities"] = attempt["capabilities"]
@@ -1232,6 +1273,7 @@ def finish(store, task, attempt, result, prepared=None):
     write_json(reports / "reports" / f"{revision}.json", report)
     report_path = reports / "reports" / f"{revision}.md"
     summary = [f"# {task['id']} · {state}", "", f"实例 {attempt['instance']} · 模型 {attempt['model'] or '未知'}"]
+    summary += report["delivery_warnings"] + ["超出交付范围：" + path for path in outside]
     summary += ["", "变更文件"] + [f"- {path}" for path in paths]
     if artifacts:
         summary += ["", "产物"] + ["- " + item["path"] for item in artifacts]
@@ -1581,6 +1623,8 @@ def verify_report(store, task, report):
 def review(store, name, action, revision, note):
     with lock(store.root / "locks" / ("task-" + name), blocking=False):
         task = store.get("tasks", name)
+        if revision is None:
+            revision = task.get("review_candidate") or task.get("report")
         if task["state"] in {"approved", "closed"} and action == "approve":
             if revision in (task.get("approved"), task.get("report")):
                 return task
@@ -1599,6 +1643,8 @@ def review(store, name, action, revision, note):
                 update_descendants(store, name)
                 store.event(name, "review_changes_requested", revision=revision)
             return task
+        if report.get("outside_scope"):
+            raise DelegateError("报告包含超出交付范围的路径")
         if task["state"] == "needs_report":
             raise DelegateError("请先续跑并补齐有效的结构化报告")
         if not report["verification"]:
@@ -1675,6 +1721,8 @@ def apply_task(store, name, revision, mode):
             with store.transaction():
                 task["state"] = "approved"
                 store.put("tasks", task)
+        if mode == "record-applied" and task.get("applied") == revision and task["state"] == "applied":
+            return {"state": "applied", "revision": revision}
         if mode == "recover":
             return {"state": task["state"], "conflicts": []}
         if task["state"] != "approved" or task["approved"] != revision:
@@ -1686,7 +1734,14 @@ def apply_task(store, name, revision, mode):
             if list(dependencies(store, task).items()) != [tuple(pair) for pair in report["dependencies"]]:
                 raise DelegateError("依赖版本已变化")
         attempt = store.get("attempts", report["attempt"])
-        rows, conflicts = workspace.plan_application(task, attempt, report["paths"])
+        if mode == "record-applied":
+            with store.transaction():
+                task.update(state="applied", applied=revision, finished=time.time())
+                store.put("tasks", task)
+                store.event(name, "application_recorded", revision=revision)
+            settle(store, name, locked=True)
+            return {"state": "applied", "revision": revision}
+        rows, conflicts = workspace.plan_application(task, attempt, report["paths"], merge=mode == "merge")
         root = workspace.origin(task)
         staging_parent = None
         if rows and not conflicts:
@@ -1698,7 +1753,7 @@ def apply_task(store, name, revision, mode):
                    "staging_parent": str(staging_parent) if staging_parent else None,
                    "changes": [{"path": row["path"], "before": workspace.summarize(row["before"]),
                                 "after": workspace.summarize(row["after"])} for row in rows]}
-        if mode == "check":
+        if mode == "check" or (mode == "merge" and conflicts):
             return preview
         if conflicts:
             raise DelegateError("原目录有冲突，请先运行 task apply --check")
