@@ -367,7 +367,7 @@ def run(store, a):
         if a.parallel is not None:
             print(f"cli-manager: queue work --parallel 已停用，本次的 {a.parallel} 被忽略。全局并发每轮按"
                   f"「可用账户数 × {ctl.SLOTS_PER_ACCOUNT}」动态计算，任何会话都不能定死或压低；"
-                  "单任务多路用 task submit --parallel，单实例上限用 instance create --parallel",
+                  "单任务多路用 task submit --parallel，单实例上限用 instance create --parallel（二者都不超过全局上限）",
                   file=sys.stderr, flush=True)
         try:
             ctl.dispatch(store, once=a.once)

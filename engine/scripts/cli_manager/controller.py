@@ -28,6 +28,8 @@ PROBE_TTL = 120
 # The queue's global slot count is never a fixed number chosen by whoever started the worker:
 # every scheduling round it is SLOTS_PER_ACCOUNT x the accounts that can take work right now.
 SLOTS_PER_ACCOUNT = 2
+# A login last confirmed this long ago is not counted as available until it is probed again.
+LIMIT_PROBE_AGE = 3 * 3600
 # Parts of an attempt directory that only a live or resumable attempt needs. Run logs stay.
 WORKING_PARTS = ("work", "repo.git", "tmp")
 RESIDUE_CACHE = "residue.json"
@@ -517,7 +519,7 @@ def available_accounts(store, now, instances=None):
     accounts = set()
     for instance in store.rows("instances") if instances is None else instances:
         account = instance.get("bound_account")
-        if account in accounts or not schedulable(instance):
+        if account in accounts or not schedulable(instance) or now - instance["probed_at"] > LIMIT_PROBE_AGE:
             continue
         if current_quota(store, instance, now)[0] or account_limited(store, account, now, attempts):
             continue
@@ -528,6 +530,13 @@ def available_accounts(store, now, instances=None):
 def global_limit(store, now=None, instances=None):
     """The queue-wide slot count for this round: SLOTS_PER_ACCOUNT per available account (0 when none)."""
     return SLOTS_PER_ACCOUNT * len(available_accounts(store, time.time() if now is None else now, instances))
+
+
+def slot_usage(store, active, now=None):
+    """(limit, used): only attempts on available accounts take slots, so an account that has just
+    run out of quota does not keep its draining attempts on the slots of accounts that still can work."""
+    accounts = available_accounts(store, time.time() if now is None else now)
+    return SLOTS_PER_ACCOUNT * len(accounts), sum(a.get("account") in accounts for a in active)
 
 
 def choose(store, task, instances, active, now):
@@ -638,10 +647,20 @@ def queue_worker_info(store):
     """The running worker's self-description, or None for a worker that predates the dynamic limit."""
     try:
         info = read(store.root / "locks" / QUEUE_WORKER_INFO)
-        os.kill(int(info["pid"]), 0)
-    except (OSError, ValueError, KeyError, TypeError):
+        alive = identity(int(info["pid"])) == info["identity"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return None
-    return info if info.get("limit") == "dynamic" else None
+    return info if alive and info.get("limit") == "dynamic" else None
+
+
+def held_worker_info(store):
+    """Describe the worker holding the lock; a new worker writes its file just after locking."""
+    for _ in range(10):
+        info = queue_worker_info(store)
+        if info:
+            return info
+        time.sleep(.2)
+    return None
 
 
 def queue_limit(store):
@@ -652,27 +671,45 @@ def queue_limit(store):
     worker = queue_worker_info(store)
     return {"limit": SLOTS_PER_ACCOUNT * len(accounts), "available_accounts": len(accounts),
             "slots_per_account": SLOTS_PER_ACCOUNT, "active": active, "pending": pending,
-            "worker": {"pid": worker["pid"], "limit": "dynamic"} if worker else None}
+            "based_on": "cached_probes",
+            "worker": {"pid": worker["pid"], "limit": "dynamic", "once": bool(worker.get("once"))}
+            if worker else None}
 
 
 def dispatch(store, *, once):
     """Run the queue. The global limit is recomputed every round; no caller can fix or lower it."""
-    info_path = store.root / "locks" / QUEUE_WORKER_INFO
-    with ExitStack() as stack:
+    path = store.root / "locks" / "queue-worker"
+    while True:
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(lock(path, blocking=False))
+            except DelegateError as error:
+                info = held_worker_info(store)
+                if info and info.get("once"):
+                    # A single round may already have read the task list: wait for it, then run here.
+                    stack.enter_context(lock(path))
+                elif info:
+                    raise QueueBusy(f"队列进程已在运行（PID {info['pid']}），它每轮按可用账户动态计算全局并发，"
+                                    "会派发本会话的新任务，无需重启或另起队列", dynamic=True) from error
+                else:
+                    raise QueueBusy("已有旧版队列进程在运行：它在启动时定死了全局并发上限，新提交的任务可能排队。"
+                                    "不要杀掉它（会带走运行中的尝试）；等它排空退出后再运行 queue work，"
+                                    "或由启动它的会话在其任务结束后重启", dynamic=False) from error
+            # Held under the worker lock, so only this process writes or removes it.
+            info_path = store.root / "locks" / QUEUE_WORKER_INFO
+            write_json(info_path, {"pid": os.getpid(), "identity": identity(os.getpid()), "limit": "dynamic",
+                                   "once": once, "started": time.time()})
+            stack.callback(info_path.unlink, missing_ok=True)
+            _dispatch(store, once=once)
+        # A session that submitted while this worker was leaving saw the lock held and relied on
+        # this worker: look once more after releasing it.
+        if once or not any(t["state"] in {"queued", "waiting_quota"} for t in store.rows("tasks")):
+            return
         try:
-            stack.enter_context(lock(store.root / "locks" / "queue-worker", blocking=False))
-        except DelegateError as error:
-            info = queue_worker_info(store)
-            if info:
-                raise QueueBusy(f"队列进程已在运行（PID {info['pid']}），它每轮按可用账户动态计算全局并发，"
-                                "会派发本会话的新任务，无需重启或另起队列", dynamic=True) from error
-            raise QueueBusy("已有旧版队列进程在运行：它在启动时定死了全局并发上限，新提交的任务可能排队。"
-                            "不要杀掉它（会带走运行中的尝试）；等它排空退出后再运行 queue work，"
-                            "或由启动它的会话在其任务结束后重启", dynamic=False) from error
-        # Held under the worker lock, so only this process writes or removes it.
-        write_json(info_path, {"pid": os.getpid(), "limit": "dynamic", "started": time.time()})
-        stack.callback(info_path.unlink, missing_ok=True)
-        _dispatch(store, once=once)
+            with lock(path, blocking=False):
+                pass
+        except DelegateError:
+            return  # another worker took over and will see the task
 
 
 def _dispatch(store, *, once):
@@ -683,9 +720,9 @@ def _dispatch(store, *, once):
         tasks = store.rows("tasks")
         active = [attempt for attempt in store.rows("attempts") if attempt["state"] in ACTIVE]
         pending = [task for task in tasks if task["state"] in {"queued", "waiting_quota"}]
-        limit = global_limit(store) if pending else 0
-        # With no usable account yet, probe anyway: the probe is what can make one usable.
-        if pending and (len(active) < limit or not limit):
+        if pending:
+            # Probe every wanted instance whose probe has expired, even with all slots taken:
+            # a newly logged-in account only joins the limit once it has been probed.
             wanted = {name for task in pending for name in
                       ([task["target"]] if task.get("target") else task["allowed"])}
             for instance in store.rows("instances"):
@@ -696,7 +733,7 @@ def _dispatch(store, *, once):
                         refresh_instance(store, instance)
                 except DelegateError:
                     continue
-            limit = global_limit(store)
+            limit, used = slot_usage(store, active)
             if not limit:
                 # No logged-in account with quota means no eligible instance for any task:
                 # dispatch nothing and record why, without failing.
@@ -704,12 +741,13 @@ def _dispatch(store, *, once):
                     for original in pending:
                         task = store.get("tasks", original["id"])
                         if (task["state"] in {"queued", "waiting_quota"}
-                                and task.get("blocked_by") != "eligible_instance"):
+                                and task.get("blocked_by") not in {"eligible_instance", "dependencies"}
+                                and task.get("wait_until", 0) <= time.time()):
                             task["blocked_by"] = "eligible_instance"
                             store.put("tasks", task)
                             store.event(task["id"], "waiting_for_instance", available_accounts=0)
             for original in pending:
-                if len(active) >= limit:
+                if used >= limit:
                     break
                 with store.transaction():
                     task = store.get("tasks", original["id"])
@@ -760,6 +798,7 @@ def _dispatch(store, *, once):
                     reconcile(store)
                     raise
                 active.append(attempt)
+                used += 1
         if once or (not active and not pending):
             return
         time.sleep(.5 if active else 3)
