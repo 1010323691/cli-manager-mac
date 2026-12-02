@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+from .store import default_state_root
+
 ENTRY = Path(__file__).resolve().parents[1] / "cm-heavy"
 RULES = "game（游戏浏览器、Electron）默认互斥，可与 Blender 并行，两类合计最多 2 路；test（vitest、tsc）独立 2 路。"
 PATTERNS = {"game": r"game_shot|av_shot|shell_shot|msedge|microsoft edge|chrome|chromium|playwright|puppeteer|electron",
@@ -175,8 +177,8 @@ def main(argv=None):
     # Attempts get CM_HEAVY_DIR only: exporting the controller state into an attempt would let its
     # commands reach the live queue database.
     pool = os.getenv("CM_HEAVY_DIR")
-    root = Path(os.getenv("CLI_MANAGER_STATE") or "~/.cli-delegate-v2").expanduser()
     if not pool:
+        root = default_state_root()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = Path(pool).expanduser() if pool else root / "heavy"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)

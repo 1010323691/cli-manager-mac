@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -84,10 +85,27 @@ def retry_busy(operation, *args):
             time.sleep(.1 * (retry + 1))
 
 
+_warned_legacy = False
+
+
+def default_state_root() -> Path:
+    global _warned_legacy
+    configured = os.environ.get("CLI_MANAGER_STATE") or os.environ.get("CLI_DELEGATE_V2_STATE")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    home = Path.home()
+    target, legacy = home / ".cli-manager", home / ".cli-delegate-v2"
+    if not target.exists() and legacy.exists():
+        if not _warned_legacy:
+            print("运行 `delegate.py state migrate` 迁移旧状态目录", file=sys.stderr)
+            _warned_legacy = True
+        return legacy.resolve()
+    return target.resolve()
+
+
 class Store:
     def __init__(self, root: Path | None = None):
-        configured = os.environ.get("CLI_MANAGER_STATE") or os.environ.get("CLI_DELEGATE_V2_STATE")
-        self.root = (root or Path(configured or "~/.cli-delegate-v2")).expanduser().resolve()
+        self.root = (root or default_state_root()).expanduser().resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         stat = self.root.stat()
         if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
