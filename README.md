@@ -146,3 +146,12 @@ codesign --verify --strict ".build/CLI Manager.app"
 ~~~
 
 Python 集成测试从同一个 Git 固定提交导出引擎到临时目录。测试通过隔离状态库、真实 CLI 命令入口和本地模拟提供方覆盖交互式认证、已有记录守卫、额度时效、队列和删除条件。UI 布局参考了 [Apple 的材质指南](https://developer.apple.com/design/human-interface-guidelines/materials)、[菜单栏指南](https://developer.apple.com/design/human-interface-guidelines/the-menu-bar) 和 [Boring Notch 的悬停交互](https://github.com/TheBoredTeam/boring.notch)。
+
+### 更新已安装应用的包内引擎
+
+修改本仓库的 `engine/` 后，退出桌面应用，在仓库根目录执行
+`env -u CLI_MANAGER_LEGACY_SOURCE ./scripts/build-app`。构建脚本将当前工作树中的引擎复制到
+`.build/CLI Manager.app/Contents/Resources/Legacy/` 并签名。用 Finder 将新包复制到
+`/Applications`，确认替换旧的 `CLI Manager.app`。运行
+`codesign --verify --strict "/Applications/CLI Manager.app"` 后重新打开应用。
+独立安装的完整 Skill 有自己的引擎副本，需另行同步版本。

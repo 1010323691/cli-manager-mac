@@ -589,8 +589,16 @@ def stop_group(pid, sig):
 
 def reconcile(store):
     settled = []
-    with store.transaction():
-        for attempt in store.rows("attempts"):
+    for observed in store.rows("attempts"):
+        if observed["state"] not in ACTIVE:
+            continue
+        pid = observed.get("pid")
+        if pid and observed.get("identity") and identity(pid) == observed["identity"]:
+            continue
+        if not pid and time.time() - observed["reserved"] < 15:
+            continue
+        with store.transaction():
+            attempt = store.get("attempts", observed["id"])
             if attempt["state"] not in ACTIVE:
                 continue
             pid = attempt.get("pid")
@@ -682,27 +690,42 @@ def dispatch(store, *, once):
     """Run the queue. The global limit is recomputed every round; no caller can fix or lower it."""
     path = store.root / "locks" / "queue-worker"
     while True:
-        with ExitStack() as stack:
+        token = secrets.token_hex(12)
+        info_path = store.root / "locks" / QUEUE_WORKER_INFO
+        try:
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(lock(path, blocking=False))
+                except DelegateError as error:
+                    info = held_worker_info(store)
+                    if info and info.get("once"):
+                        # A single round may already have read the task list: wait for it, then run here.
+                        stack.enter_context(lock(path))
+                    elif info:
+                        raise QueueBusy(f"队列进程已在运行（PID {info['pid']}），它每轮按可用账户动态计算全局并发，"
+                                        "会派发本会话的新任务，无需重启或另起队列", dynamic=True) from error
+                    else:
+                        try:
+                            with lock(path, blocking=False):
+                                pass
+                        except DelegateError:
+                            pass
+                        else:
+                            continue
+                        raise QueueBusy("已有旧版队列进程在运行：它在启动时定死了全局并发上限，新提交的任务可能排队。"
+                                        "不要杀掉它（会带走运行中的尝试）；等它排空退出后再运行 queue work，"
+                                        "或由启动它的会话在其任务结束后重启", dynamic=False) from error
+                write_json(info_path, {"pid": os.getpid(), "identity": identity(os.getpid()), "limit": "dynamic",
+                                       "token": token, "once": once, "started": time.time()})
+                _dispatch(store, once=once)
+        finally:
+            # A successor may already own the lock or have replaced the description.
             try:
-                stack.enter_context(lock(path, blocking=False))
-            except DelegateError as error:
-                info = held_worker_info(store)
-                if info and info.get("once"):
-                    # A single round may already have read the task list: wait for it, then run here.
-                    stack.enter_context(lock(path))
-                elif info:
-                    raise QueueBusy(f"队列进程已在运行（PID {info['pid']}），它每轮按可用账户动态计算全局并发，"
-                                    "会派发本会话的新任务，无需重启或另起队列", dynamic=True) from error
-                else:
-                    raise QueueBusy("已有旧版队列进程在运行：它在启动时定死了全局并发上限，新提交的任务可能排队。"
-                                    "不要杀掉它（会带走运行中的尝试）；等它排空退出后再运行 queue work，"
-                                    "或由启动它的会话在其任务结束后重启", dynamic=False) from error
-            # Held under the worker lock, so only this process writes or removes it.
-            info_path = store.root / "locks" / QUEUE_WORKER_INFO
-            write_json(info_path, {"pid": os.getpid(), "identity": identity(os.getpid()), "limit": "dynamic",
-                                   "once": once, "started": time.time()})
-            stack.callback(info_path.unlink, missing_ok=True)
-            _dispatch(store, once=once)
+                with lock(path, blocking=False):
+                    if info_path.exists() and read(info_path).get("token") == token:
+                        info_path.unlink()
+            except DelegateError:
+                pass
         # A session that submitted while this worker was leaving saw the lock held and relied on
         # this worker: look once more after releasing it.
         if once or not any(t["state"] in {"queued", "waiting_quota"} for t in store.rows("tasks")):
@@ -1365,9 +1388,11 @@ def cancel(store, name, locked):
         store.event(name, "cancel_requested")
 
 
-def requeue(store, name, *, native, note):
+def requeue(store, name, *, native, note, interrupted_only=False):
     with store.transaction():
         task = store.get("tasks", name)
+        if interrupted_only and task["state"] != "interrupted":
+            raise DelegateError("任务状态已变化")
         if task["state"] in FINISHED | ACTIVE | {"approved", "applying", "queued"}:
             raise DelegateError("请先完成当前操作或退回审核")
         attempt = store.get("attempts", task["attempt"]) if task.get("attempt") else None
@@ -1383,7 +1408,8 @@ def requeue(store, name, *, native, note):
                 raise DelegateError("原生续跑要求依赖版本一致")
             if not Path(attempt.get("work", "/nonexistent")).is_dir():
                 raise DelegateError("原任务工作目录不存在")
-        task.update(state="queued", native_resume=native, continue_note=note or task.get("continue_note"),
+        task.update(state="queued", native_resume=native, resume_queued_at=time.time(), blocked_by=None,
+                    continue_note=note or task.get("continue_note"),
                     handoff=task.get("handoff"),
                     target=attempt["instance"] if native else (task.get("handoff") or {}).get("target"), review_candidate=None, report=None)
         if not native and attempt and attempt.get("outcome") == "quota":
@@ -1469,9 +1495,16 @@ def decide(store, name, request_id, action, answers, message, always=False):
     return {"id": request_id, "action": action, **({"always": True} if always else {})}
 
 
+def waiting_resume(task):
+    if task["state"] != "queued" or not task.get("native_resume"):
+        return False
+    queued_at = task.get("resume_queued_at")
+    return task.get("blocked_by") == "eligible_instance" or (queued_at is not None and time.time() - queued_at >= 60)
+
+
 def prepare_handoff(store, name):
     task = store.get("tasks", name)
-    if task["state"] in ACTIVE | FINISHED | {"approved", "applying", "queued"}:
+    if task["state"] in ACTIVE | FINISHED | {"approved", "applying", "queued"} and not waiting_resume(task):
         raise DelegateError("交接要求未合入、已停止的尝试")
     attempt = store.get("attempts", task["attempt"])
     if task["kind"] != "image" and not attempt.get("checkpoint"):
@@ -1512,7 +1545,7 @@ def start_handoff(store, name, target, brief, authorized, source_id, model=None,
         access.confirm_full(interactive)
     with store.transaction():
         task = store.get("tasks", name)
-        if task["state"] in ACTIVE | FINISHED | {"approved", "applying", "queued"}:
+        if task["state"] in ACTIVE | FINISHED | {"approved", "applying", "queued"} and not waiting_resume(task):
             raise DelegateError("任务目前无法交接")
         source = store.get("attempts", source_id)
         other = store.get("instances", target)
@@ -1551,7 +1584,7 @@ def start_handoff(store, name, target, brief, authorized, source_id, model=None,
         path = store.task_dir(name) / "handoffs" / (new_id(source_id) + ".brief.md")
         write(path, brief.encode())
         task.setdefault("bindings", {})[target] = other["generation"]
-        task.update(state="queued", target=target, native_resume=False, report=None, review_candidate=None,
+        task.update(state="queued", target=target, native_resume=False, blocked_by=None, report=None, review_candidate=None,
                     wait_until=0, continue_note=None,
                     model=model or (task.get("model") if other["provider"] == original["provider"] else None),
                     effort=effort or (task.get("effort") if other["provider"] == original["provider"] else None),

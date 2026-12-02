@@ -410,7 +410,29 @@ def script_review(text, *, secrets):
     return None
 
 
-def smart_review(kind, display, floor, *, secrets, own, readable):
+def local_script_rule(patterns, display, floor, work):
+    command = display.get("command") or ""
+    cwd = display.get("cwd")
+    if (not patterns or floor or not cwd or not inside(cwd, [work]) or
+            display.get("additional_permissions") or display.get("network") or
+            not re.fullmatch(r"[a-zA-Z0-9_./= +@-]+", command)):
+        return None
+    tokens = command.split()
+    if len(tokens) < 2 or tokens[0] not in {"python3", "node", "bash"}:
+        return None
+    script = Path(cwd) / tokens[1]
+    if tokens[1].startswith("-") or not script.is_file():
+        return None
+    for token in tokens[1:]:
+        for value in token.split("="):
+            if not inside(Path(cwd) / value, [work]):
+                return None
+    if any(not inside(path, [work]) for path in display.get("paths") or []):
+        return None
+    return next((pattern for pattern in patterns if re.fullmatch(pattern, command)), None)
+
+
+def smart_review(kind, display, floor, *, secrets, own, readable, script_limit=SCRIPT_LIMIT):
     """Reason the planning session must decide this request, or None when `smart` may accept it.
 
     Accepted without asking: a command (or file change) with no floor, no extra permission grant and no
@@ -458,7 +480,7 @@ def smart_review(kind, display, floor, *, secrets, own, readable):
             if not inside(path, own):
                 continue   # a tool on a read-only root; named paths outside both sets were refused above
             try:
-                if path.stat().st_size > SCRIPT_LIMIT:
+                if path.stat().st_size > script_limit:
                     return f"脚本过大，未能读完：{path.name}"
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:

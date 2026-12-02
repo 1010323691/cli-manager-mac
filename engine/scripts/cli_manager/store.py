@@ -71,6 +71,19 @@ def lock(path: Path, *, blocking: bool = True):
         yield
 
 
+def retry_busy(operation, *args):
+    for retry in range(3):
+        try:
+            return operation(*args)
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 255
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            if retry == 2:
+                raise DelegateError("状态库持续繁忙，请稍后重试") from error
+            time.sleep(.1 * (retry + 1))
+
+
 class Store:
     def __init__(self, root: Path | None = None):
         configured = os.environ.get("CLI_MANAGER_STATE") or os.environ.get("CLI_DELEGATE_V2_STATE")
@@ -81,9 +94,9 @@ class Store:
             raise DelegateError(f"状态目录须由当前用户拥有并设为 0700：{self.root}")
         self.db = sqlite3.connect(self.root / "state.sqlite3", timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
+        retry_busy(self.db.execute, "PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.executescript("""
+        retry_busy(self.db.executescript, """
             CREATE TABLE IF NOT EXISTS instances(
                 id TEXT PRIMARY KEY, data TEXT NOT NULL
             );
@@ -165,7 +178,7 @@ class Store:
 
     @contextlib.contextmanager
     def transaction(self):
-        self.db.execute("BEGIN IMMEDIATE")
+        retry_busy(self.db.execute, "BEGIN IMMEDIATE")
         try:
             yield
             self.db.commit()
@@ -200,7 +213,7 @@ class Store:
         self.db.execute(f"INSERT INTO {table}({cols}) VALUES({marks}) ON CONFLICT(id) DO UPDATE SET {updates}", values)
 
     def event(self, task, kind: str, **data):
-        self.db.execute("INSERT INTO events(task,time,type,data) VALUES(?,?,?,?)",
+        retry_busy(self.db.execute, "INSERT INTO events(task,time,type,data) VALUES(?,?,?,?)",
                         (task, time.time(), kind, encode(data)))
 
     def events(self, task: str, since: int):

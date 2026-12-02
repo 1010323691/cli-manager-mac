@@ -789,8 +789,15 @@ class CodexGate:
                     self.event("approval_heavy_denied", **audit)
                     return self.refuse(method, payload, "重负载命令",
                                        f"{heavy.RULES} 请使用 {heavy.ENTRY} --class 类别 标签 -- 命令。")
+            rule = (access.local_script_rule(self.task.get("auto_allow"), display, floor, self.attempt["work"])
+                    if kind == "command" and self.task.get("auto_allow") else None)
             review = access.smart_review(kind, display, floor, secrets=self.secrets, own=self.own,
-                                         readable=self.readable)
+                                         readable=self.readable,
+                                         script_limit=(4 * 1024 * 1024 if rule else access.SCRIPT_LIMIT))
+            if rule and review is None:
+                self.settle({**request, "rule": rule}, "allow", "rule")
+                self.event("approval_rule_allowed", rule=rule, **audit)
+                return self.reply(method, payload, True)
             if review is None:
                 self.settle(request, "allow", "smart")
                 self.event("approval_smart_allowed", **audit)

@@ -226,6 +226,16 @@ class OwnershipTest(unittest.TestCase):
         self.assertEqual(cache, self.call("desktop", "inspect-decisions")["entries"])
         self.assertNotIn("decision", json.dumps(self.call("desktop", "snapshot")))
 
+    def test_bulk_resume_only_visits_owned_tasks(self):
+        for name, receipt in (("mine", self.primary), ("theirs", self.other)):
+            self.submit(name, receipt)
+            task = self.store.get("tasks", name)
+            task["state"] = "interrupted"
+            self.store.put("tasks", task)
+        result = self.planner(self.primary, "resume", "--all-interrupted")
+        self.assertEqual([row["id"] for row in result["skipped"]], ["mine"])
+        self.assertEqual(self.store.get("tasks", "theirs")["state"], "interrupted")
+
     def test_queue_watch_returns_pending_and_settled_with_owner_isolation(self):
         idle = self.call("planner", "--receipt", self.primary, "queue", "watch", "--wait", 1)
         self.assertEqual(idle, {"reason": "idle", "pending": [], "settled": [], "active": []})

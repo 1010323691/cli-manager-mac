@@ -243,3 +243,10 @@ task submit --heavy-policy 默认为 enforce。在 Codex 智能审批中，未�
 目录宜放在项目忽略规则覆盖的位置，以免报告和截图进入代码补丁。
 只读审查在收集后自动关闭。工作副本回收和普通清理都会保留这些产物。
 `task cleanup <任务> --artifacts` 可预览包含产物的清理范围，加 `--confirm` 执行。
+
+### 批量任务的续跑与监听
+
+- `queue watch --since 0` 返回当前结果和事件序号 `since`，下一次传回该序号即可跳过没有新事件的结束任务。待处理审批持续显示到决策完成。省略游标沿用快照模式。
+- 直接引擎和规划会话支持 `task resume --all-interrupted [--note 说明] [--limit N]`。规划会话只恢复归属自己的任务。按任务登记顺序恢复，默认不限数量，限制仅计成功入队项。结果的 `skipped` 列出无法原生续跑的原因。
+- 原生续跑明确被原实例阻塞或已排队 60 秒时，`task status` 提供 `handoff_hint`。可继续等，也可按 `task handoff prepare` 的素材撰写简报再执行 `task handoff start`。目标和能力授权检查沿用交接流程。
+- Codex 智能档可在提交时重复指定 `--auto-allow 'python3 tools/render.py --frame [0-9]+'`，默认无规则。完整匹配且工作目录、脚本与命令参数路径均在工作树内时，控制器将脚本审查大小上限从 256 KiB 提高到 4 MiB；安全底线和脚本内容检查继续生效。支持简单的 python3、node、bash 调用，命中时审计事件为 `approval_rule_allowed`。
