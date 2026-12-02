@@ -201,7 +201,17 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual((self.store.get("tasks", "held")["state"], self.copies("held")), ("cancelled", []))
 
     def test_read_only_review_closes_with_its_report(self):
-        status = self.finish("audit", "look only", "--kind", "review", state="closed")
+        (self.project / ".gitignore").write_text("design/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "ignore reports")
+        status = self.finish("audit", "mkdir design\nedit design/report.md complete", "--kind", "review",
+                             "--artifact-dir", "design", state="closed")
+        evidence, = (self.store.task_dir("audit") / "artifacts").glob("*/design/report.md")
+        self.assertEqual(evidence.read_text().strip(), "complete")
+        self.cli("task", "cleanup", "audit", "--confirm")
+        self.assertTrue(evidence.exists())
+        self.cli("task", "cleanup", "audit", "--artifacts", "--confirm")
+        self.assertFalse(evidence.exists())
         self.assertEqual(self.copies("audit"), [])
         self.assertEqual(status["approved"], status["report"])
         self.assertTrue(Path(status["report_path"]).is_file() and Path(status["summary_path"]).is_file())

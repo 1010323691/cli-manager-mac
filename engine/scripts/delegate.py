@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -53,6 +54,8 @@ def emit(data):
 
 def task_status(store, name):
     task = store.get("tasks", name)
+    if ctl.waiting_resume(task):
+        task["handoff_hint"] = f"原实例暂不可用，可运行 task handoff prepare {name} 并选择交接目标"
     folder = store.task_dir(name)
     attempts = [a for a in store.rows("attempts") if a["task"] == name]
     for attempt in attempts:
@@ -91,6 +94,26 @@ def submit(store, a):
                              "write_dirs": [str(item) for item in a.write_dir],
                              "image": {"on": True, "off": False, None: None}[a.image],
                              "confirm_full": a.confirm_full}}
+    if a.auto_allow:
+        try:
+            for pattern in a.auto_allow:
+                re.compile(pattern)
+        except re.error as error:
+            raise DelegateError(f"--auto-allow 正则无效：{error}") from error
+        spec["auto_allow"] = a.auto_allow
+    if a.allow_path:
+        if any(not pat or Path(pat).is_absolute() or ".." in Path(pat).parts for pat in a.allow_path):
+            raise DelegateError("--allow-path 需要项目根相对 glob")
+        spec["allow_paths"] = a.allow_path
+    if a.heavy_policy != "enforce":
+        spec["heavy_policy"] = a.heavy_policy
+    config = store.root / "config.json"
+    patterns = a.artifact_dir if a.artifact_dir is not None else (ctl.read(config).get("artifact_dirs", []) if config.exists() else [])
+    if not isinstance(patterns, list) or any(not isinstance(p, str) or not Path(p).parts or Path(p).is_absolute()
+                                             or ".." in Path(p).parts for p in patterns):
+        raise DelegateError("artifact_dirs 需要工作树相对路径列表")
+    if patterns:
+        spec["artifact_dirs"] = patterns
     if a.keep_open:
         if a.kind != "review":
             raise DelegateError("--keep-open 只用于 --kind review")
@@ -131,40 +154,57 @@ def queue_watch(store, a, *, task_filter=None):
         store.get("tasks", name)
     tracked = list(explicit)
     while True:
-        if not explicit:
-            for row in store.rows("tasks"):
-                if (task_filter is None or task_filter(row)) and row["state"] in WAITING_STATES:
-                    if row["id"] not in tracked:
-                        tracked.append(row["id"])
-            if not tracked:
-                return {"reason": "idle", "pending": [], "settled": [], "active": []}
-        pending_items = []
-        settled = []
-        active = []
-        for name in list(tracked):
-            try:
-                task = task_status(store, name)
-            except DelegateError:
-                if explicit:
-                    raise
-                tracked.remove(name)
-                continue
-            if task["pending"]:
-                pending_items.append({"task_id": task["id"], "state": task["state"], "requests": task["pending"]})
-            if task["state"] in WAITING_STATES:
-                active.append({"id": task["id"], "state": task["state"], "pending_count": len(task["pending"])})
-            else:
-                settled.append({"id": task["id"], "state": task["state"],
-                                "report_path": task["report_path"],
-                                "patch_path": task["patch_path"],
-                                "summary_path": task["summary_path"]})
-        if pending_items:
-            return {"reason": "pending", "pending": pending_items, "settled": settled, "active": active}
-        if settled:
-            return {"reason": "settled", "pending": [], "settled": settled, "active": active}
-        if time.monotonic() >= deadline:
-            return {"reason": "timeout", "pending": [], "settled": [], "active": active}
+        store.db.execute("BEGIN")
+        try:
+            result = _queue_poll(store, a, explicit, tracked, task_filter, deadline)
+        finally:
+            store.db.rollback()
+        if result is not None:
+            return result
         time.sleep(.25)
+
+
+def _queue_poll(store, a, explicit, tracked, task_filter, deadline):
+    since = getattr(a, "since", None)
+    cursor = {}
+    changed = set()
+    if since is not None:
+        latest = store.db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+        cursor["since"] = max(latest, since)
+        changed = {row[0] for row in store.db.execute("SELECT DISTINCT task FROM events WHERE seq>?", (since,))}
+    if not explicit:
+        for row in store.rows("tasks"):
+            if (task_filter is None or task_filter(row)) and (row["state"] in WAITING_STATES or row["id"] in changed):
+                if row["id"] not in tracked:
+                    tracked.append(row["id"])
+        if not tracked:
+            return {**cursor, "reason": "idle", "pending": [], "settled": [], "active": []}
+    pending_items = []
+    settled = []
+    active = []
+    for name in list(tracked):
+        try:
+            task = task_status(store, name)
+        except DelegateError:
+            if explicit:
+                raise
+            tracked.remove(name)
+            continue
+        if task["pending"]:
+            pending_items.append({"task_id": task["id"], "state": task["state"], "requests": task["pending"]})
+        if task["state"] in WAITING_STATES:
+            active.append({"id": task["id"], "state": task["state"], "pending_count": len(task["pending"])})
+        elif since is None or name in changed:
+            settled.append({"id": task["id"], "state": task["state"],
+                            "report_path": task["report_path"],
+                            "patch_path": task["patch_path"],
+                            "summary_path": task["summary_path"]})
+    if pending_items:
+        return {**cursor, "reason": "pending", "pending": pending_items, "settled": settled, "active": active}
+    if settled:
+        return {**cursor, "reason": "settled", "pending": [], "settled": settled, "active": active}
+    if time.monotonic() >= deadline:
+        return {**cursor, "reason": "timeout", "pending": [], "settled": [], "active": active}
 
 
 def image_sheet(store, a):
@@ -174,7 +214,7 @@ def image_sheet(store, a):
         if task["kind"] != "image" or task["state"] not in {"approved", "applied"}:
             raise DelegateError(f"图像任务尚未批准：{name}")
         report = ctl.review_report(store, task, task["approved"])
-        asset, = report["artifacts"]
+        asset = report["artifacts"][0]
         location = Path(asset["path"])
         if ctl.artifact(location) != asset:
             raise DelegateError(f"产物摘要不匹配：{name}")
@@ -231,10 +271,12 @@ def parse(argv=None):
     work.add_argument("--once", action="store_true", help="扫描并派发一轮后退出")
     qwatch = queue.add_parser("watch", help="等待任意活动任务出现待批请求或走出运行/排队态")
     qwatch.add_argument("--wait", type=positive, default=300)
+    qwatch.add_argument("--since", type=int, help="仅报告游标之后有新事件的结束任务，首次可传 0")
     qwatch.add_argument("--task", dest="tasks", type=identifier, action="append", default=[],
                         help="只关注这些任务 ID，可重复；省略时关注全部活动/排队任务")
     tasks = commands(root.add_parser("task"), 1)
     add = tasks.add_parser("submit")
+    add.add_argument("--heavy-policy", choices=("enforce", "advise", "off"), default="enforce")
     add.add_argument("--id", type=identifier)
     add.add_argument("--project", type=path)
     add.add_argument("--kind", choices=("code", "review", "image"), default="code")
@@ -263,6 +305,9 @@ def parse(argv=None):
     add.add_argument("--write-dir", type=absolute, action="append", default=[], help="追加可写目录（绝对路径），可重复")
     add.add_argument("--image", choices=("on", "off"), help="Codex 自带生图，默认 on；sandbox 档关闭")
     add.add_argument("--confirm-full", action="store_true")
+    add.add_argument("--auto-allow", action="append", default=[], help="智能档任务目录内脚本命令的完整匹配正则，可重复")
+    add.add_argument("--allow-path", action="append", help="允许交付的根相对 Git glob，可重复")
+    add.add_argument("--artifact-dir", action="append", help="保留匹配的工作树相对目录，可重复")
     add.add_argument("--keep-open", action="store_true",
                      help="只读审查正常结束后停在 review，便于在原会话追问；结论由 task review approve 确认")
     add.add_argument("--verify")
@@ -280,8 +325,13 @@ def parse(argv=None):
     d.add_argument("--always", action="store_true",
                    help="allow 时本会话同类请求放行（acceptForSession）；不可逆操作不适用")
     add_id(tasks, "cancel")
-    for operation in ("retry", "resume"):
-        add_id(tasks, operation).add_argument("--note")
+    add_id(tasks, "retry").add_argument("--note")
+    resume = tasks.add_parser("resume")
+    target = resume.add_mutually_exclusive_group(required=True)
+    target.add_argument("id", nargs="?", type=identifier)
+    target.add_argument("--all-interrupted", action="store_true")
+    resume.add_argument("--limit", type=positive)
+    resume.add_argument("--note")
 
     handoff = commands(tasks.add_parser("handoff"), 2)
     add_id(handoff, "prepare")
@@ -299,16 +349,17 @@ def parse(argv=None):
     reviews = commands(tasks.add_parser("review"), 2)
     for operation in ("approve", "request-changes"):
         review = add_id(reviews, operation)
-        review.add_argument("--revision", required=True)
+        review.add_argument("--revision", help="默认使用当前报告")
         review.add_argument("--note")
 
     apply = add_id(tasks, "apply")
     apply.add_argument("--revision")
     modes = apply.add_mutually_exclusive_group(required=True)
-    for mode in ("check", "apply", "recover", "integrate", "record-integration"):
+    for mode in ("check", "apply", "merge", "record-applied", "recover", "integrate", "record-integration"):
         modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
     clean = tasks.add_parser("cleanup")
     clean.add_argument("id", nargs="?", type=identifier)
+    clean.add_argument("--artifacts", action="store_true", help="同时清理收集的产物目录")
     clean.add_argument("--all-finished", action="store_true", help="所有已结束（applied、cancelled、closed、discarded）的任务")
     clean.add_argument("--state", action="append", default=[], help="配合 --all-finished：只处理这些结束状态，可重复")
     clean.add_argument("--older-than", type=duration, help="配合 --all-finished：只处理结束时间早于此时长的任务，如 7d、12h")
@@ -327,6 +378,11 @@ def parse(argv=None):
 
 def run(store, a):
     if a.command == "_attempt":
+        requested = int(os.getenv("CM_ATTEMPT_NICE", "10"))
+        if not 0 <= requested <= 19:
+            raise DelegateError("CM_ATTEMPT_NICE 须为 0 到 19")
+        if os.getpriority(os.PRIO_PROCESS, 0) < requested:
+            os.setpriority(os.PRIO_PROCESS, 0, requested)
         ctl.execute(store, a.id, a.reservation)
         return None
     group, action = (a.command, getattr(a, "command_1", None))
@@ -397,6 +453,22 @@ def run(store, a):
         ctl.stop_task(store, a.id)
         return task_status(store, a.id)
     if action in {"retry", "resume"}:
+        if getattr(a, "all_interrupted", False):
+            result = {"queued": [], "skipped": []}
+            for task in store.rows("tasks"):
+                if task["state"] != "interrupted":
+                    continue
+                try:
+                    ctl.requeue(store, task["id"], native=True, note=a.note, interrupted_only=True)
+                except DelegateError as error:
+                    result["skipped"].append({"id": task["id"], "reason": str(error)})
+                    continue
+                result["queued"].append(task["id"])
+                if len(result["queued"]) == a.limit:
+                    break
+            return result
+        if getattr(a, "limit", None):
+            raise DelegateError("--limit 仅用于 --all-interrupted")
         return ctl.requeue(store, a.id, native=action == "resume", note=a.note)
     if action == "handoff":
         if a.command_2 == "prepare":
@@ -405,7 +477,8 @@ def run(store, a):
                                  a.model, a.effort, authorize_access=a.authorize_access,
                                  confirm_full=a.confirm_full)
     if action == "review":
-        return ctl.review(store, a.id, a.command_2, a.revision, a.note)
+        task = ctl.review(store, a.id, a.command_2, a.revision, a.note)
+        return {**task, "revision_help": "report 为原始报告摘要，approved 为含审核验证结果的版本摘要，应用时使用 approved"}
     if action == "apply":
         if a.mode != "recover" and not a.revision:
             raise DelegateError("--revision 需要提供已审核版本")
@@ -416,10 +489,10 @@ def run(store, a):
         if a.all_finished == bool(a.id):
             raise DelegateError("请给出任务 ID，或用 --all-finished 处理全部已结束任务")
         if a.all_finished:
-            return ctl.cleanup_finished(store, states=a.state, older_than=a.older_than, confirmed=a.confirm)
+            return ctl.cleanup_finished(store, states=a.state, older_than=a.older_than, confirmed=a.confirm, artifacts=a.artifacts)
         if a.state or a.older_than is not None:
             raise DelegateError("--state 和 --older-than 只配合 --all-finished 使用")
-        return ctl.cleanup(store, a.id, a.confirm)
+        return ctl.cleanup(store, a.id, a.confirm, artifacts=a.artifacts)
     if action == "export":
         return ctl.export_image(store, a.id, a.revision, a.output)
     raise DelegateError("未知命令")

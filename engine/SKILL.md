@@ -16,3 +16,9 @@ description: 管理独立登录的 Claude Code 和 Codex CLI 实例。用户要�
 3. 任务中断时，按任务状态和用户授权决定等待、原会话续跑、重试或交接。由主会话整理交接简报。见 [续跑与交接](references/handoff.md)。
 4. 主会话读取报告和实际补丁，审核结果后按依赖顺序预览并应用。生图按同一队列跟踪，审核后导出。见 [审核与应用](references/review-and-apply.md) 和 [生图](references/images.md)。
 5. 主会话负责收尾。任务应用、取消或只读审查给出结论后，控制器自动回收它的工作副本；停在 `review`、`approved`、`failed` 等状态的任务不会自己结束，不打算应用的逐个 `task cancel`。一批任务处理完后运行 `task cleanup --all-finished` 查看预览，确认后加 `--confirm`。`task list` 或 `queue work` 提示工作副本占用过大时按提示清理。状态含义、保留规则和关闭开关见 [任务状态与清理](references/scheduling.md#任务状态与清理)。
+
+### 可复制到派工简报的主机资源规则
+
+任务可以并行。游戏截图、Edge/Chrome 和 Electron 共用一个 game 名额，可与 Blender 并行，两类合计最多两路。全量 vitest/tsc 使用独立的两路 test 池。请用简报中给出的 cm-heavy 绝对路径执行，例如 `cm-heavy --class test 全量检查 -- npm test`。查看持有者和等待者用 `cm-heavy --status`。
+
+`task submit --heavy-policy enforce` 为默认值，智能审批拒绝未包装的重负载请求。advise 只注入提示，off 关闭提示。尝试默认 nice 10；并发、识别表达式和优先级的环境变量见[调度配置](references/scheduling.md#主机重负载调度)。

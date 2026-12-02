@@ -21,6 +21,7 @@ python3 "$R" queue work
 | `--model`、`--effort` | Codex 默认选择该实例模型列表中版本最新的 Sol，思考强度为 `medium`。两个参数可单独指定，只覆盖对应默认值。实例须支持最终组合才会派发。Claude 使用自身默认，显式参数按其别名和强度检查 |
 | `--handoff-to` | 可重复给预授权接手的实例。交接手续见 [续跑与交接](handoff.md) |
 | `--depends-on` | 可重复给已存在的同项目上游任务 ID。上游审核通过后，下游可以派发 |
+| `--allow-path` | 可重复，限定补丁允许交付的根相对 glob。默认不限。越界路径会触发退回修改，见 [交付范围](review-and-apply.md#兄弟任务与交付范围) |
 | `--include` | 可重复给 Git 根目录相对文件路径，把指定的未提交内容纳入基线。文件处理及工作目录见 [审核与应用](review-and-apply.md#工作目录与基线) |
 | `--access` | Codex 任务的能力档位，默认 `smart`，见 [能力档位](#能力档位)。`open` 把越界请求全部送主会话，`sandbox` 为封闭沙箱，`full` 需要 `--confirm-full` 并由用户在交互式终端输入确认 |
 | `--network` | `on`（默认，外网和本机回环）、`loopback`（只允许 127.0.0.1 / localhost）、`off`。`sandbox` 档强制 `off` |
@@ -213,3 +214,41 @@ python3 "$R" task cleanup --all-finished --confirm
 - `task list` 和常驻的 `queue work` 结束时，如果已停止任务的工作副本合计超过 10 GB，会在标准错误输出一行提示和清理命令，标准输出的 JSON 不变。阈值用 `CLI_MANAGER_RESIDUE_WARN_GB` 调整，设为 `0` 关闭。`task list` 的统计最多花 2 秒并缓存 10 分钟。时间内没走完说明文件很多，此时不论是否达到阈值都会提示，并写明数字是下限。
 
 源码对应 [入口、游标和输出](../scripts/delegate.py)、[授权与队列](../scripts/cli_manager/controller.py) 和 [额度与审批协议](../scripts/cli_manager/backend.py)。
+
+### 主机重负载调度
+
+队列继续按账号派发任务。只有重负载命令竞争资源，在工具安装目录执行：
+
+```sh
+scripts/cm-heavy --class game 材质截图 -- node game_shot.mjs
+scripts/cm-heavy 模型烘焙 -- blender -b scene.blend
+scripts/cm-heavy 全量类型检查 -- npx tsc --noEmit
+scripts/cm-heavy --status
+```
+
+状态目录的 heavy 子目录保存锁与活动记录。状态列表中 holding 为持有者，waiting 为等待者。退出或终止包装进程后，监督进程向整个命令进程组发送 SIGTERM，组退出后释放名额，5 秒后仍有成员才发送 SIGKILL。显式指定类别时可省略标签，默认使用子命令程序名。各会话须共用 CLI_MANAGER_STATE 和同一套上限。尝试内只拿到 `CM_HEAVY_DIR`（指向该 heavy 子目录），不导出 `CLI_MANAGER_STATE`，避免子代理的命令读写真实状态库。审批按每段命令实际启动的程序识别重负载，忽略从词首开始的 shell 注释。单引号内的命令替换标记以及双引号内经过反斜杠转义的标记按字面参数处理。遇到实际命令替换时，回退到原命令文本识别类别，不能据此确认已包装。
+
+在启动队列前设置环境变量。CM_HEAVY_GAME 默认 1，截图浏览器和 Electron 互斥。CM_HEAVY_TOTAL 默认 2，限制 game 和 blender 的总数。CM_HEAVY_TEST 默认 2，独立限制 vitest、tsc 等全量检查。三项均为正整数。CM_HEAVY_PATTERN_GAME、CM_HEAVY_PATTERN_BLENDER、CM_HEAVY_PATTERN_TEST 可分别替换类别识别正则，按上述顺序忽略大小写匹配。未知命令用 --class 指定。CM_ATTEMPT_NICE 默认 10，可设 0 至 19，尝试及后代继承优先级，已处于更低优先级时保留原值。
+
+task submit --heavy-policy 默认为 enforce。在 Codex 智能审批中，未包装的匹配命令直接拒绝并提示用法；使用简报中的绝对路径包装后按内部命令接受例行检查，额外权限和安全底线继续生效。advise 只提示，off 关闭提示。沙箱内直接执行且未触发审批的命令依靠代理遵守简报。
+
+包管理器命令按参数中出现的词保守判断，误拒时可用 `cm-heavy` 包装。`--class` 必须等于命令里命中的最严类别（game > blender > test）：参数中任何位置出现浏览器或 Electron 关键词都只能声明 game，例如测试文件名含 electron 时改用 `--class game`。
+
+## 收集任务产物
+
+提交时可重复指定工作树根目录下的目录或通配模式，例如
+`--artifact-dir 'design/shots/{task_id}' --artifact-dir 'design/{task_id}*'`。
+控制器用实际任务 ID 替换 `{task_id}`。可在状态目录的 `config.json` 中设置
+`{"artifact_dirs":["design/shots/{task_id}"]}`。默认列表为空，显式选项覆盖配置。
+每次尝试结束时，控制器将匹配目录中的普通文件按相对路径保存到
+`tasks/<任务>/artifacts/<尝试>/`，在报告中列出文件。没有匹配目录时跳过。
+目录宜放在项目忽略规则覆盖的位置，以免报告和截图进入代码补丁。
+只读审查在收集后自动关闭。工作副本回收和普通清理都会保留这些产物。
+`task cleanup <任务> --artifacts` 可预览包含产物的清理范围，加 `--confirm` 执行。
+
+### 批量任务的续跑与监听
+
+- `queue watch --since 0` 返回当前结果和事件序号 `since`，下一次传回该序号即可跳过没有新事件的结束任务。待处理审批持续显示到决策完成。省略游标沿用快照模式。
+- 直接引擎和规划会话支持 `task resume --all-interrupted [--note 说明] [--limit N]`。规划会话只恢复归属自己的任务。按任务登记顺序恢复，默认不限数量，限制仅计成功入队项。结果的 `skipped` 列出无法原生续跑的原因。
+- 原生续跑明确被原实例阻塞（`blocked_by: eligible_instance`）时，`task status` 提供 `handoff_hint`；只因全局槽位或额度排队不算。可继续等，也可按 `task handoff prepare` 的素材撰写简报再执行 `task handoff start`。目标和能力授权检查沿用交接流程。
+- Codex 智能档可在提交时重复指定 `--auto-allow 'python3 tools/render.py --frame [0-9]+'`，默认无规则。完整匹配且工作目录、脚本与命令参数路径均在工作树内时，控制器将脚本审查大小上限从 256 KiB 提高到 4 MiB；安全底线和脚本内容检查继续生效。支持简单的 python3、node、bash 调用，以及 Codex 用 zsh -lc 或 bash -lc 展示的同类单条命令，命中时审计事件为 `approval_rule_allowed`。

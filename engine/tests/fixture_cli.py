@@ -28,6 +28,10 @@ def edit(prompt):
         if line.startswith("edit "):
             _, path, body = line.split(" ", 2)
             Path(path).write_text(body + "\n")
+        if line.startswith("replace-line "):
+            _, path, old, new = line.split(" ", 3)
+            target = Path(path)
+            target.write_text(target.read_text().replace(old + "\n", new + "\n"))
         if line.startswith("require "):
             _, path, body = line.split(" ", 2)
             assert Path(path).read_text() == body + "\n", line

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+from itertools import chain
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -18,7 +20,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from . import access, backend, workspace
+from . import access, backend, heavy, workspace
 from .store import DelegateError, digest, identifier, identity, lock, write, write_json
 
 ACTIVE = {"starting", "running", "stopping"}
@@ -587,8 +589,16 @@ def stop_group(pid, sig):
 
 def reconcile(store):
     settled = []
-    with store.transaction():
-        for attempt in store.rows("attempts"):
+    for observed in store.rows("attempts"):
+        if observed["state"] not in ACTIVE:
+            continue
+        pid = observed.get("pid")
+        if pid and observed.get("identity") and identity(pid) == observed["identity"]:
+            continue
+        if not pid and time.time() - observed["reserved"] < 15:
+            continue
+        with store.transaction():
+            attempt = store.get("attempts", observed["id"])
             if attempt["state"] not in ACTIVE:
                 continue
             pid = attempt.get("pid")
@@ -680,27 +690,42 @@ def dispatch(store, *, once):
     """Run the queue. The global limit is recomputed every round; no caller can fix or lower it."""
     path = store.root / "locks" / "queue-worker"
     while True:
-        with ExitStack() as stack:
+        token = secrets.token_hex(12)
+        info_path = store.root / "locks" / QUEUE_WORKER_INFO
+        try:
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(lock(path, blocking=False))
+                except DelegateError as error:
+                    info = held_worker_info(store)
+                    if info and info.get("once"):
+                        # A single round may already have read the task list: wait for it, then run here.
+                        stack.enter_context(lock(path))
+                    elif info:
+                        raise QueueBusy(f"队列进程已在运行（PID {info['pid']}），它每轮按可用账户动态计算全局并发，"
+                                        "会派发本会话的新任务，无需重启或另起队列", dynamic=True) from error
+                    else:
+                        try:
+                            with lock(path, blocking=False):
+                                pass
+                        except DelegateError:
+                            pass
+                        else:
+                            continue
+                        raise QueueBusy("已有旧版队列进程在运行：它在启动时定死了全局并发上限，新提交的任务可能排队。"
+                                        "不要杀掉它（会带走运行中的尝试）；等它排空退出后再运行 queue work，"
+                                        "或由启动它的会话在其任务结束后重启", dynamic=False) from error
+                write_json(info_path, {"pid": os.getpid(), "identity": identity(os.getpid()), "limit": "dynamic",
+                                       "token": token, "once": once, "started": time.time()})
+                _dispatch(store, once=once)
+        finally:
+            # A successor may already own the lock or have replaced the description.
             try:
-                stack.enter_context(lock(path, blocking=False))
-            except DelegateError as error:
-                info = held_worker_info(store)
-                if info and info.get("once"):
-                    # A single round may already have read the task list: wait for it, then run here.
-                    stack.enter_context(lock(path))
-                elif info:
-                    raise QueueBusy(f"队列进程已在运行（PID {info['pid']}），它每轮按可用账户动态计算全局并发，"
-                                    "会派发本会话的新任务，无需重启或另起队列", dynamic=True) from error
-                else:
-                    raise QueueBusy("已有旧版队列进程在运行：它在启动时定死了全局并发上限，新提交的任务可能排队。"
-                                    "不要杀掉它（会带走运行中的尝试）；等它排空退出后再运行 queue work，"
-                                    "或由启动它的会话在其任务结束后重启", dynamic=False) from error
-            # Held under the worker lock, so only this process writes or removes it.
-            info_path = store.root / "locks" / QUEUE_WORKER_INFO
-            write_json(info_path, {"pid": os.getpid(), "identity": identity(os.getpid()), "limit": "dynamic",
-                                   "once": once, "started": time.time()})
-            stack.callback(info_path.unlink, missing_ok=True)
-            _dispatch(store, once=once)
+                with lock(path, blocking=False):
+                    if info_path.exists() and read(info_path).get("token") == token:
+                        info_path.unlink()
+            except DelegateError:
+                pass
         # A session that submitted while this worker was leaving saw the lock held and relied on
         # this worker: look once more after releasing it.
         if once or not any(t["state"] in {"queued", "waiting_quota"} for t in store.rows("tasks")):
@@ -977,6 +1002,8 @@ def run_native(store, instance, task, attempt, directory, cancel):
         source = store.get("attempts", handoff_tasks["source"])
     if task.get("continue_note"):
         prompt += "\n\n## 主会话追加指示\n" + task["continue_note"]
+    if task["kind"] != "image" and task.get("heavy_policy", "enforce") != "off":
+        prompt += f"\n\n## 主机资源规则\n{heavy.RULES} 请申请执行 {shlex.quote(str(heavy.ENTRY))} --class 类别 标签 -- 命令 参数。"
     if task["kind"] == "image":
         work = directory / "work"
         work.mkdir(mode=0o700, exist_ok=True)
@@ -1071,6 +1098,74 @@ def artifact(path):
         return {"path": str(path), "bytes": path.stat().st_size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
 
 
+def collect_artifacts(store, task, attempt):
+    if not attempt.get("work") or not task.get("artifact_dirs"):
+        return []
+    work = Path(attempt["work"])
+    if work.resolve() != work:
+        raise DelegateError("产物工作树路径已变化")
+    destination = store.task_dir(task["id"]) / "artifacts" / attempt["id"]
+    records = {}
+    for pattern in task["artifact_dirs"]:
+        for folder in sorted(work.glob(pattern.replace("{task_id}", task["id"]))):
+            workspace.safe_path(work, folder.relative_to(work).as_posix())
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            for path in chain([folder], folder.rglob("*")):
+                relative = path.relative_to(work).as_posix()
+                workspace.safe_path(work, relative)
+                if path.is_symlink() or relative in records:
+                    continue
+                target = destination / relative
+                if path.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise DelegateError(f"产物必须是普通文件：{relative}")
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+                    if workspace.stat_stamp(os.fstat(stream.fileno())) != workspace.stat_stamp(info):
+                        raise DelegateError(f"收集时产物已变化：{relative}")
+                    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                        staged = Path(staging) / "data"
+                        with staged.open("wb") as output:
+                            shutil.copyfileobj(stream, output)
+                        # Publish a complete independent copy before reporting its digest.
+                        staged.replace(target)
+                records[relative] = artifact(target)
+    return [records[key] for key in sorted(records)]
+
+
+def delivery_warnings(repo, base, commit, paths, patch):
+    warnings = []
+    if len(paths) > 100:
+        warnings.append(f"变更文件数 {len(paths)} 超过 100")
+    binaries = patch.count(b"\nGIT binary patch\n")
+    if binaries >= 20:
+        warnings.append(f"涉及 {binaries} 个二进制文件")
+    if not paths:
+        return warnings
+    # Query sizes in one batch. Only small preimages can be LFS pointers.
+    records = workspace.git(repo, "diff", "--raw", "--no-abbrev", "--no-renames", "-z",
+                            "--diff-filter=M", base, commit).split(b"\0")
+    candidates = []
+    for header, path in zip(records[::2], records[1::2]):
+        old_mode, new_mode, old_oid, new_oid, _ = header.split()
+        if old_mode.startswith(b":100") and new_mode.startswith(b"100"):
+            candidates.append((old_oid, new_oid, os.fsdecode(path)))
+    if candidates:
+        sizes = workspace.git(repo, "cat-file", "--batch-check=%(objectsize)",
+                              inp=b"".join(old + b"\n" for old, _, _ in candidates)).splitlines()
+        for (old, new, path), size in zip(candidates, sizes):
+            if int(size) > 1024 or not workspace.LFS_POINTER.fullmatch(
+                    workspace.git(repo, "cat-file", "blob", old.decode())):
+                continue
+            if (int(workspace.git(repo, "cat-file", "-s", new.decode())) > 1024
+                    or not workspace.LFS_POINTER.fullmatch(workspace.git(repo, "cat-file", "blob", new.decode()))):
+                warnings.append(f"LFS 指针被真实内容替换：{path}")
+    return warnings
+
+
 def capture_result(store, task, attempt, result):
     paths, patch, artifacts = [], b"", []
     validation_issue = None
@@ -1081,11 +1176,17 @@ def capture_result(store, task, attempt, result):
             workspace.git(repo, "update-ref", "refs/heads/checkpoint", commit)
             attempt.update(checkpoint=commit, checkpoint_tree=workspace.text(repo, "rev-parse", commit + "^{tree}"))
             paths = workspace.changes(attempt, commit)
+            patterns = task.get("allow_paths", [])
+            if patterns:
+                excluded = [":(top,exclude,glob)" + pattern for pattern in patterns]
+                attempt["outside_scope"] = workspace.names(workspace.git(
+                    repo, "diff", "--no-renames", "--name-only", "-z", attempt["base"], commit, "--", *excluded))
             for path in paths:
                 value = workspace.tree_entry(repo, commit, path)
                 if value and value["type"] != "directory":
                     workspace.entry(work, path)
             patch = workspace.git(repo, "diff", "--no-renames", "--binary", attempt["base"], commit)
+            attempt["delivery_warnings"] = delivery_warnings(repo, attempt["base"], commit, paths, patch)
             if task["kind"] == "review" and paths:
                 raise DelegateError("只读任务产生工作树改动")
         except (DelegateError, OSError, subprocess.SubprocessError) as error:
@@ -1095,6 +1196,11 @@ def capture_result(store, task, attempt, result):
         exported = store.task_dir(task["id"]) / "reports" / (attempt["id"] + source.suffix)
         write(exported, source.read_bytes())
         artifacts.append(artifact(exported))
+    try:
+        artifacts.extend(collect_artifacts(store, task, attempt))
+    except (DelegateError, OSError, ValueError) as error:
+        issue = f"产物收集失败：{error}"
+        validation_issue = f"{validation_issue}；{issue}" if validation_issue else issue
     for index, generated in enumerate(result.get("generated") or [], 1):
         # Built-in image generation inside a code task: keep a controller-owned copy for review
         # and note where the worker placed the image.
@@ -1138,6 +1244,10 @@ def finish(store, task, attempt, result, prepared=None):
     elif code == "ok" and not validate_report(result):
         code = "needs_report"
     state = {"ok": "review", "quota": "waiting_quota"}.get(code, code)
+    outside = attempt.get("outside_scope", [])
+    if outside and state == "review":
+        state = "changes_requested"
+        task["continue_note"] = "请移除允许范围外的改动：" + "、".join(outside)
     attempt.update(state=state, outcome=code, paths=paths)
     if code == "auth" or result.get("quota"):
         instance = store.get("instances", attempt["instance"], required=False)
@@ -1173,8 +1283,9 @@ def finish(store, task, attempt, result, prepared=None):
               "diagnostic": validation_issue or result.get("diagnostic"), "verification": None,
               "baseline": attempt.get("base"), "paths": paths, "branch": attempt.get("branch"),
               "work": attempt.get("work"), "commit": attempt.get("checkpoint"),
-              "dependencies": attempt["revisions"], "artifacts": artifacts,
+              "dependencies": attempt["revisions"], "artifacts": artifacts, "lfs_missing": attempt.get("lfs_missing", []),
               "patch_sha256": hashlib.sha256(patch).hexdigest()}
+    report.update(outside_scope=outside, delivery_warnings=attempt.get("delivery_warnings", []))
     if attempt.get("capabilities"):
         # Tasks from before capability tiers keep their original report shape.
         report["capabilities"] = attempt["capabilities"]
@@ -1186,7 +1297,12 @@ def finish(store, task, attempt, result, prepared=None):
     write_json(reports / "reports" / f"{revision}.json", report)
     report_path = reports / "reports" / f"{revision}.md"
     summary = [f"# {task['id']} · {state}", "", f"实例 {attempt['instance']} · 模型 {attempt['model'] or '未知'}"]
+    summary += report["delivery_warnings"] + ["超出交付范围：" + path for path in outside]
     summary += ["", "变更文件"] + [f"- {path}" for path in paths]
+    if artifacts:
+        summary += ["", "产物"] + ["- " + item["path"] for item in artifacts]
+    if attempt.get("lfs_missing"):
+        summary += ["", "未物化的 LFS 文件"] + attempt["lfs_missing"]
     summary += ["", "子代理报告", "", json.dumps(report["reported"], ensure_ascii=False, indent=2)]
     if report["diagnostic"]:
         summary += ["", str(report["diagnostic"])]
@@ -1273,9 +1389,11 @@ def cancel(store, name, locked):
         store.event(name, "cancel_requested")
 
 
-def requeue(store, name, *, native, note):
+def requeue(store, name, *, native, note, interrupted_only=False):
     with store.transaction():
         task = store.get("tasks", name)
+        if interrupted_only and task["state"] != "interrupted":
+            raise DelegateError("任务状态已变化")
         if task["state"] in FINISHED | ACTIVE | {"approved", "applying", "queued"}:
             raise DelegateError("请先完成当前操作或退回审核")
         attempt = store.get("attempts", task["attempt"]) if task.get("attempt") else None
@@ -1291,7 +1409,8 @@ def requeue(store, name, *, native, note):
                 raise DelegateError("原生续跑要求依赖版本一致")
             if not Path(attempt.get("work", "/nonexistent")).is_dir():
                 raise DelegateError("原任务工作目录不存在")
-        task.update(state="queued", native_resume=native, continue_note=note or task.get("continue_note"),
+        task.update(state="queued", native_resume=native, blocked_by=None,
+                    continue_note=note or task.get("continue_note"),
                     handoff=task.get("handoff"),
                     target=attempt["instance"] if native else (task.get("handoff") or {}).get("target"), review_candidate=None, report=None)
         if not native and attempt and attempt.get("outcome") == "quota":
@@ -1377,9 +1496,16 @@ def decide(store, name, request_id, action, answers, message, always=False):
     return {"id": request_id, "action": action, **({"always": True} if always else {})}
 
 
+def waiting_resume(task):
+    if task["state"] != "queued" or not task.get("native_resume"):
+        return False
+    # Only a busy original instance justifies leaving the native session; a full queue does not.
+    return task.get("blocked_by") == "eligible_instance"
+
+
 def prepare_handoff(store, name):
     task = store.get("tasks", name)
-    if task["state"] in ACTIVE | FINISHED | {"approved", "applying", "queued"}:
+    if task["state"] in ACTIVE | FINISHED | {"approved", "applying", "queued"} and not waiting_resume(task):
         raise DelegateError("交接要求未合入、已停止的尝试")
     attempt = store.get("attempts", task["attempt"])
     if task["kind"] != "image" and not attempt.get("checkpoint"):
@@ -1420,7 +1546,7 @@ def start_handoff(store, name, target, brief, authorized, source_id, model=None,
         access.confirm_full(interactive)
     with store.transaction():
         task = store.get("tasks", name)
-        if task["state"] in ACTIVE | FINISHED | {"approved", "applying", "queued"}:
+        if task["state"] in ACTIVE | FINISHED | {"approved", "applying", "queued"} and not waiting_resume(task):
             raise DelegateError("任务目前无法交接")
         source = store.get("attempts", source_id)
         other = store.get("instances", target)
@@ -1459,7 +1585,7 @@ def start_handoff(store, name, target, brief, authorized, source_id, model=None,
         path = store.task_dir(name) / "handoffs" / (new_id(source_id) + ".brief.md")
         write(path, brief.encode())
         task.setdefault("bindings", {})[target] = other["generation"]
-        task.update(state="queued", target=target, native_resume=False, report=None, review_candidate=None,
+        task.update(state="queued", target=target, native_resume=False, blocked_by=None, report=None, review_candidate=None,
                     wait_until=0, continue_note=None,
                     model=model or (task.get("model") if other["provider"] == original["provider"] else None),
                     effort=effort or (task.get("effort") if other["provider"] == original["provider"] else None),
@@ -1496,7 +1622,9 @@ def verify_report(store, task, report):
         workspace.init_repo(repo, literal=not task["baseline"]["git"])
         workspace.import_commit(repo, Path(attempt["repo"]), report["commit"])
         workspace.git(repo, "worktree", "add", "--quiet", "--detach", str(work), report["commit"])
-        if not task["baseline"]["git"]:
+        if task["baseline"]["git"]:
+            workspace.materialize_lfs(repo, work, Path(task["baseline"]["root"]), report["commit"])
+        else:
             (work / ".git").unlink()
         home, tmp = directory / "home", directory / "tmp"
         for path in (home, tmp):
@@ -1529,6 +1657,8 @@ def verify_report(store, task, report):
 def review(store, name, action, revision, note):
     with lock(store.root / "locks" / ("task-" + name), blocking=False):
         task = store.get("tasks", name)
+        if revision is None:
+            revision = task.get("review_candidate") or task.get("report")
         if task["state"] in {"approved", "closed"} and action == "approve":
             if revision in (task.get("approved"), task.get("report")):
                 return task
@@ -1547,6 +1677,8 @@ def review(store, name, action, revision, note):
                 update_descendants(store, name)
                 store.event(name, "review_changes_requested", revision=revision)
             return task
+        if report.get("outside_scope"):
+            raise DelegateError("报告包含超出交付范围的路径")
         if task["state"] == "needs_report":
             raise DelegateError("请先续跑并补齐有效的结构化报告")
         if not report["verification"]:
@@ -1623,6 +1755,8 @@ def apply_task(store, name, revision, mode):
             with store.transaction():
                 task["state"] = "approved"
                 store.put("tasks", task)
+        if mode == "record-applied" and task.get("applied") == revision and task["state"] == "applied":
+            return {"state": "applied", "revision": revision}
         if mode == "recover":
             return {"state": task["state"], "conflicts": []}
         if task["state"] != "approved" or task["approved"] != revision:
@@ -1634,7 +1768,14 @@ def apply_task(store, name, revision, mode):
             if list(dependencies(store, task).items()) != [tuple(pair) for pair in report["dependencies"]]:
                 raise DelegateError("依赖版本已变化")
         attempt = store.get("attempts", report["attempt"])
-        rows, conflicts = workspace.plan_application(task, attempt, report["paths"])
+        if mode == "record-applied":
+            with store.transaction():
+                task.update(state="applied", applied=revision, finished=time.time())
+                store.put("tasks", task)
+                store.event(name, "application_recorded", revision=revision)
+            settle(store, name, locked=True)
+            return {"state": "applied", "revision": revision}
+        rows, conflicts = workspace.plan_application(task, attempt, report["paths"], merge=mode == "merge")
         root = workspace.origin(task)
         staging_parent = None
         if rows and not conflicts:
@@ -1646,7 +1787,7 @@ def apply_task(store, name, revision, mode):
                    "staging_parent": str(staging_parent) if staging_parent else None,
                    "changes": [{"path": row["path"], "before": workspace.summarize(row["before"]),
                                 "after": workspace.summarize(row["after"])} for row in rows]}
-        if mode == "check":
+        if mode == "check" or (mode == "merge" and conflicts):
             return preview
         if conflicts:
             raise DelegateError("原目录有冲突，请先运行 task apply --check")
@@ -1836,7 +1977,7 @@ def reclaim(store, name):
     store.event(name, "auto_cleaned", state=task["state"], bytes=freed, paths=[str(path) for path in paths])
 
 
-def cleanup(store, name, confirmed, *, measure=True):
+def cleanup(store, name, confirmed, *, measure=True, artifacts=False):
     with lock(store.root / "locks" / ("task-" + name), blocking=False):
         task = store.get("tasks", name)
         refs = dependants(store.rows("tasks"), name)
@@ -1857,6 +1998,8 @@ def cleanup(store, name, confirmed, *, measure=True):
                     disposable = clip / session
                     if not clip.is_symlink() and disposable.resolve().is_relative_to(clip):
                         paths.append(disposable)
+        if artifacts:
+            paths.append(store.task_dir(name) / "artifacts")
         paths = existing_directories(paths)
         journal_path = store.task_dir(name) / "apply.json"
         journal = read(journal_path) if journal_path.is_file() and task["state"] == "applied" else {}
@@ -1893,7 +2036,7 @@ def cleanup(store, name, confirmed, *, measure=True):
         return plan
 
 
-def cleanup_finished(store, *, states=(), older_than=None, confirmed=False):
+def cleanup_finished(store, *, states=(), older_than=None, confirmed=False, artifacts=False):
     """Preview, or with `confirmed` perform, the cleanup of every finished task that matches."""
     unknown = sorted(set(states) - FINISHED)
     if unknown:
@@ -1908,9 +2051,9 @@ def cleanup_finished(store, *, states=(), older_than=None, confirmed=False):
         if older_than is not None and (ended is None or now - ended < older_than):
             continue
         try:
-            plan = cleanup(store, task["id"], False, measure=not confirmed)
+            plan = cleanup(store, task["id"], False, measure=not confirmed, artifacts=artifacts)
             if plan["eligible"] and plan["paths"] and confirmed:
-                plan = cleanup(store, task["id"], True)
+                plan = cleanup(store, task["id"], True, artifacts=artifacts)
         except (DelegateError, OSError) as error:
             skipped.append({"task": task["id"], "state": task["state"], "reason": str(error)})
             continue
@@ -2008,7 +2151,7 @@ def export_image(store, name, revision, output):
         if task["kind"] != "image" or task["state"] not in {"approved", "applied"} or task["approved"] != revision:
             raise DelegateError("请选择已审核的图像报告")
         report = review_report(store, task, revision)
-        asset, = report["artifacts"]
+        asset = report["artifacts"][0]
         source = Path(asset["path"])
         if artifact(source) != asset:
             raise DelegateError("图像产物校验失败")

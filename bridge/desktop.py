@@ -174,9 +174,18 @@ class PlannerStore(EngineStore):
         self.owner = owner
         self.operation = args.command_1
         self.target = args.id
+        self.bulk_resume = getattr(args, "all_interrupted", False)
         self.check = None
 
+    def rows(self, table):
+        rows = super().rows(table)
+        if table == "tasks" and self.bulk_resume:
+            return [row for row in rows if ownership.is_owner(row, self.owner)]
+        return rows
+
     def put(self, table, record):
+        if table == "tasks" and self.bulk_resume:
+            ownership.require_owner(record, self.owner)
         if table == "tasks" and self.operation == "submit":
             record[ownership.RECORD] = self.owner
         return super().put(table, record)
@@ -721,7 +730,7 @@ def planner(argv):
                 store.db.close()
         store = PlannerStore(owner, args)
         try:
-            if args.command_1 != "submit":
+            if args.command_1 != "submit" and not store.bulk_resume:
                 store.get("tasks", args.id)
             if args.command_1 == "decide":
                 # The old decision function reads this task inside its own transaction.

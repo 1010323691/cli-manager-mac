@@ -7,6 +7,7 @@ import shlex
 import shutil
 from pathlib import Path
 
+from .heavy import unwrap
 from .store import DelegateError
 
 TIERS = ("smart", "open", "sandbox", "full")
@@ -374,7 +375,7 @@ SMART_REVIEW = re.compile(
     r"(?:npm|pnpm|yarn|bun)\s+(?:[^;&|]*\s)?(?:install|i|add|ci|update|upgrade|dlx|create)\b|"
     r"(?:cargo|gem|go)\s+install\b|(?:bunx|uvx|pipx)\b|"
     r"git\s+config\s+(?:[^;&|]*\s)?--(?:global|system)\b|chmod\s+(?:[^;&|]*\s)?-R\b|"
-    r"(?:>|>>)\s*(?:/|~)|\$\(|`", re.I)
+    r"(?:>|>>)\s*(?:/|~)", re.I)
 SMART_SCRIPT_REVIEW = re.compile(
     r"\b(?:sudo|osascript|launchctl|networksetup|crontab|killall|pkill)\b|child_process[^\n]*\b(?:exec|execSync)\s*\(|"
     r"\bos\.system\s*\(|\bsubprocess\.[a-z_]+\([^\n]*shell\s*=\s*True|\beval\s*\(|"
@@ -410,7 +411,29 @@ def script_review(text, *, secrets):
     return None
 
 
-def smart_review(kind, display, floor, *, secrets, own, readable):
+def local_script_rule(patterns, display, floor, work):
+    command = unwrap(display.get("command") or "")
+    cwd = display.get("cwd")
+    if (not patterns or floor or not cwd or not inside(cwd, [work]) or
+            display.get("additional_permissions") or display.get("network") or
+            not re.fullmatch(r"[a-zA-Z0-9_./= +@-]+", command)):
+        return None
+    tokens = command.split()
+    if len(tokens) < 2 or tokens[0] not in {"python3", "node", "bash"}:
+        return None
+    script = Path(cwd) / tokens[1]
+    if tokens[1].startswith("-") or not script.is_file():
+        return None
+    for token in tokens[1:]:
+        for value in token.split("="):
+            if not inside(Path(cwd) / value, [work]):
+                return None
+    if any(not inside(path, [work]) for path in display.get("paths") or []):
+        return None
+    return next((pattern for pattern in patterns if re.fullmatch(pattern, command)), None)
+
+
+def smart_review(kind, display, floor, *, secrets, own, readable, script_limit=SCRIPT_LIMIT, wrapped_child=False):
     """Reason the planning session must decide this request, or None when `smart` may accept it.
 
     Accepted without asking: a command (or file change) with no floor, no extra permission grant and no
@@ -429,7 +452,9 @@ def smart_review(kind, display, floor, *, secrets, own, readable):
         outside = [path for path in display.get("paths") or [] if not inside(path, own)]
         return f"修改任务目录之外的文件：{outside[0]}" if outside else None
     command = display.get("command") or ""
-    if SMART_REVIEW.search(command):
+    literal_args = wrapped_child and not any(Path(word).name in {"sh", "zsh", "bash", "dash", "eval"}
+                                             for word in shlex.split(command))
+    if SMART_REVIEW.search(command) or (not literal_args and ("$(" in command or "`" in command)):
         return "命令改动系统、访问其他主机或把控制交给其他程序"
     for host in URL.findall(command):
         if not loopback(host):
@@ -440,7 +465,7 @@ def smart_review(kind, display, floor, *, secrets, own, readable):
     cwd = display.get("cwd")
     if cwd and not inside(cwd, own):
         return "命令不在任务目录内执行"
-    for tokens in segments(command):
+    for tokens in ([shlex.split(command)] if wrapped_child else segments(command)):
         if Path(tokens[0]).name == "npx":
             # `npx <tool>` downloads the package when the project does not have it.
             tool = next((token for token in tokens[1:] if not token.startswith("-")), None)
@@ -458,7 +483,7 @@ def smart_review(kind, display, floor, *, secrets, own, readable):
             if not inside(path, own):
                 continue   # a tool on a read-only root; named paths outside both sets were refused above
             try:
-                if path.stat().st_size > SCRIPT_LIMIT:
+                if path.stat().st_size > script_limit:
                     return f"脚本过大，未能读完：{path.name}"
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
