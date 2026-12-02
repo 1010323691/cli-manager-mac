@@ -5,6 +5,8 @@ import base64
 import ctypes
 import fnmatch
 import hashlib
+import json
+import re
 import os
 import secrets
 import shutil
@@ -379,6 +381,75 @@ def check_path_aliases(work: Path, tracked):
             directory = path
 
 
+LFS_POINTER = re.compile(rb"version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize ([0-9]+)\n?")
+
+
+def materialize_lfs(repo, work, original, commit):
+    tracked = git(repo, "ls-tree", "-rz", "--name-only", commit)
+    attrs = names(git(work, "check-attr", "-z", "--stdin", "filter", inp=tracked))
+    if "lfs" not in attrs[2::3]:
+        return []
+    blobs = {}
+    for item in git(repo, "ls-tree", "-rz", commit).split(b"\0"):
+        if item:
+            meta, filename = item.split(b"\t", 1)
+            blobs[os.fsdecode(filename)] = meta.split()[2].decode()
+    common = Path(text(original, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    configured = git(original, "config", "--local", "--get", "lfs.storage", required=False)
+    storage = common / (os.fsdecode(configured.rstrip(b"\n")) if configured else "lfs")
+    manifest, missing = {}, []
+    for relative, driver in zip(attrs[::3], attrs[2::3]):
+        if driver != "lfs":
+            continue
+        path = safe_path(work, relative)
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024:
+            continue
+        pointer = path.read_bytes()
+        match = LFS_POINTER.fullmatch(pointer)
+        if not match:
+            continue
+        oid = match[1].decode()
+        obj = storage / "objects" / oid[:2] / oid[2:4] / oid
+        mode = path.stat().st_mode
+        for source in (obj, original / relative):
+            if source.resolve() != source or not source.is_file() or source.stat().st_size != int(match[2]):
+                continue
+            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+                staged = Path(temp) / "data"
+                if not clone(source, staged) or staged.is_symlink():
+                    continue
+                with staged.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != oid:
+                        continue
+                staged.chmod(stat.S_IMODE(mode))
+                staged.replace(path)
+            manifest[relative] = [oid, blobs[relative], int(match[2]), path_stamp(path)]
+            break
+        else:
+            missing.append(relative)
+            manifest[relative] = [oid, blobs[relative], int(match[2]), None]
+    if manifest:
+        write_json(repo / "materialized.json", manifest)
+    return missing
+
+
+def materialized_entries(repo, work):
+    manifest = repo / "materialized.json"
+    entries = {}
+    if manifest.exists():
+        for relative, (oid, blob, size, stamp) in json.loads(manifest.read_text()).items():
+            path = safe_path(work, relative)
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
+                continue
+            if stamp is None or path_stamp(path) != tuple(stamp):
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != oid:
+                        continue
+            mode = "100755" if path.stat().st_mode & stat.S_IXUSR else "100644"
+            entries[relative] = os.fsencode(f"{mode} {blob}\t{relative}\0")
+    return entries
+
+
 def snapshot(repo: Path, work: Path, parent: str | None, *, include=(), force_all=False):
     with tempfile.TemporaryDirectory(dir=repo.parent) as temp:
         env = {"GIT_DIR": str(repo), "GIT_WORK_TREE": str(work),
@@ -390,7 +461,14 @@ def snapshot(repo: Path, work: Path, parent: str | None, *, include=(), force_al
             # A non-Git project may contain a .gitignore. Copy its files as-is.
             git(work, "add", "-A", "--force", "--", ".", *COPY_EXCLUDES, extra=env)
         else:
-            git(work, "add", "-A", "--", ".", extra=env)
+            entries = materialized_entries(repo, work)
+            if entries:
+                specs = [b".", *(os.fsencode(":(exclude,literal)" + path) for path in entries)]
+                git(work, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul",
+                    inp=b"\0".join(specs) + b"\0", extra=env)
+                git(work, "update-index", "-z", "--index-info", inp=b"".join(entries.values()), extra=env)
+            else:
+                git(work, "add", "-A", "--", ".", extra=env)
             if include:
                 git(work, "add", "--force", "--", *(":(literal)" + name for name in include), extra=env)
         tree = text(work, "write-tree", extra=env)
@@ -589,6 +667,18 @@ def freeze(project: Path, directory: Path, include: list[str]):
                 validate_links(scratch, repo, head)
                 present = []
                 for relative in include:
+                    # Explicitly including a clean, hydrated model still freezes its pointer.
+                    target = safe_path(scratch, relative)
+                    source = safe_path(original, relative)
+                    if (target.is_file() and not target.is_symlink() and target.stat().st_size <= 1024
+                            and (pointer := LFS_POINTER.fullmatch(target.read_bytes()))
+                            and names(git(scratch, "check-attr", "-z", "filter", "--", relative))[-1] == "lfs"
+                            and source.is_file() and not source.is_symlink()
+                            and source.stat().st_size == int(pointer[2])):
+                        with source.open("rb") as stream:
+                            if hashlib.file_digest(stream, "sha256").hexdigest() == pointer[1].decode():
+                                target.chmod(stat.S_IMODE(source.stat().st_mode))
+                                continue
                     value = entry(original, relative)
                     install(scratch, relative, value)
                     if value is not None:
@@ -637,7 +727,8 @@ def setup(directory: Path, frozen_repo: Path, task: dict, attempt: dict, patches
             git(work, "apply", "--binary", "-", inp=delta)
         if text(repo, "rev-parse", snapshot(repo, work, base, force_all=force_all) + "^{tree}") != expected_tree:
             raise DelegateError("交接后的工作树与检查点不一致")
-    validate_links(work, repo, snapshot(repo, work, base, force_all=force_all))
+    checkout = snapshot(repo, work, base, force_all=force_all)
+    validate_links(work, repo, checkout)
     git(repo, "update-ref", "refs/heads/" + branch, base)
     git(work, "reset", "--mixed", "--quiet", base)
     if not task["baseline"]["git"]:
@@ -645,7 +736,8 @@ def setup(directory: Path, frozen_repo: Path, task: dict, attempt: dict, patches
     cwd = work / task["baseline"]["project_subdir"]
     if not cwd.is_dir() or not cwd.resolve().is_relative_to(work):
         raise DelegateError("任务基线缺少工作子目录")
-    return {"base": base, "base_tree": text(repo, "rev-parse", base + "^{tree}"),
+    missing = materialize_lfs(repo, work, Path(task["baseline"]["root"]), checkout) if not force_all else []
+    return {"lfs_missing": missing, "base": base, "base_tree": text(repo, "rev-parse", base + "^{tree}"),
             "branch": branch, "cwd": str(cwd), "work": str(work), "repo": str(repo)}
 
 

@@ -230,3 +230,15 @@ scripts/cm-heavy --status
 在启动队列前设置环境变量。CM_HEAVY_GAME 默认 1，截图浏览器和 Electron 互斥。CM_HEAVY_TOTAL 默认 2，限制 game 和 blender 的总数。CM_HEAVY_TEST 默认 2，独立限制 vitest、tsc 等全量检查。三项均为正整数。CM_HEAVY_PATTERN_GAME、CM_HEAVY_PATTERN_BLENDER、CM_HEAVY_PATTERN_TEST 可分别替换类别识别正则，按上述顺序忽略大小写匹配。未知命令用 --class 指定。CM_ATTEMPT_NICE 默认 10，可设 0 至 19，尝试及后代继承优先级，已处于更低优先级时保留原值。
 
 task submit --heavy-policy 默认为 enforce。在 Codex 智能审批中，未包装的匹配命令直接拒绝并提示用法；使用简报中的绝对路径包装后按内部命令接受例行检查，额外权限和安全底线继续生效。advise 只提示，off 关闭提示。沙箱内直接执行且未触发审批的命令依靠代理遵守简报。
+
+## 收集任务产物
+
+提交时可重复指定工作树根目录下的目录或通配模式，例如
+`--artifact-dir 'design/shots/{task_id}' --artifact-dir 'design/{task_id}*'`。
+控制器用实际任务 ID 替换 `{task_id}`。可在状态目录的 `config.json` 中设置
+`{"artifact_dirs":["design/shots/{task_id}"]}`。默认列表为空，显式选项覆盖配置。
+每次尝试结束时，控制器将匹配目录中的普通文件按相对路径保存到
+`tasks/<任务>/artifacts/<尝试>/`，在报告中列出文件。没有匹配目录时跳过。
+目录宜放在项目忽略规则覆盖的位置，以免报告和截图进入代码补丁。
+只读审查在收集后自动关闭。工作副本回收和普通清理都会保留这些产物。
+`task cleanup <任务> --artifacts` 可预览包含产物的清理范围，加 `--confirm` 执行。

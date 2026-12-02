@@ -203,6 +203,35 @@ class CliTest(unittest.TestCase):
     def approve(self, task):
         return self.cli("task", "review", "approve", task["id"], "--revision", task["report"])["approved"]
 
+    def test_local_lfs_content_stays_out_of_checkpoint(self):
+        content = b"local model"
+        oid = hashlib.sha256(content).hexdigest()
+        pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(content)}\n"
+        (self.project / ".gitattributes").write_text("*.glb filter=lfs\n")
+        (self.project / "model.glb").write_text(pointer)
+        self.git("add", ".")
+        self.git("commit", "-qm", "model pointer")
+        obj = self.project / ".git/lfs/objects" / oid[:2] / oid[2:4] / oid
+        obj.parent.mkdir(parents=True)
+        obj.write_bytes(content)
+        folder = self.root / "baseline"
+        baseline = workspace.freeze(self.project, folder, [])
+        with patch.object(workspace, "clone", side_effect=shutil.copyfile):
+            attempt = workspace.setup(self.root / "attempt", folder / "baseline.git", {"baseline": baseline},
+                                      {"id": "model"}, [])
+        repo, work = Path(attempt["repo"]), Path(attempt["work"])
+        self.assertEqual((work / "model.glb").read_bytes(), content)
+        self.assertEqual(workspace.snapshot(repo, work, attempt["base"]), attempt["base"])
+        obj.unlink()
+        (work / "model.glb").write_text(pointer)
+        self.assertEqual(workspace.materialize_lfs(repo, work, self.project, attempt["base"]), ["model.glb"])
+        self.assertEqual((work / "model.glb").read_text(), pointer)
+        (work / "model.glb").write_bytes(content)
+        self.assertEqual(workspace.snapshot(repo, work, attempt["base"]), attempt["base"])
+        (work / "model.glb").write_bytes(b"edited")
+        changed = workspace.snapshot(repo, work, attempt["base"])
+        self.assertEqual(workspace.changes(attempt, changed), ["model.glb"])
+
     def test_git_worktree_preserves_index_and_unrelated_edits(self):
         self.register("claude1", "claude", "claude@example.invalid")
         (self.project / "untouched.txt").write_text("staged\n")

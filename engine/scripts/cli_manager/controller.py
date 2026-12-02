@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from itertools import chain
 import json
 import os
 import re
@@ -1074,6 +1075,44 @@ def artifact(path):
         return {"path": str(path), "bytes": path.stat().st_size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
 
 
+def collect_artifacts(store, task, attempt):
+    if not attempt.get("work") or not task.get("artifact_dirs"):
+        return []
+    work = Path(attempt["work"])
+    if work.resolve() != work:
+        raise DelegateError("产物工作树路径已变化")
+    destination = store.task_dir(task["id"]) / "artifacts" / attempt["id"]
+    records = {}
+    for pattern in task["artifact_dirs"]:
+        for folder in sorted(work.glob(pattern.replace("{task_id}", task["id"]))):
+            workspace.safe_path(work, folder.relative_to(work).as_posix())
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            for path in chain([folder], folder.rglob("*")):
+                relative = path.relative_to(work).as_posix()
+                workspace.safe_path(work, relative)
+                if path.is_symlink() or relative in records:
+                    continue
+                target = destination / relative
+                if path.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise DelegateError(f"产物必须是普通文件：{relative}")
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+                    if workspace.stat_stamp(os.fstat(stream.fileno())) != workspace.stat_stamp(info):
+                        raise DelegateError(f"收集时产物已变化：{relative}")
+                    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                        staged = Path(staging) / "data"
+                        with staged.open("wb") as output:
+                            shutil.copyfileobj(stream, output)
+                        # Publish a complete independent copy before reporting its digest.
+                        staged.replace(target)
+                records[relative] = artifact(target)
+    return [records[key] for key in sorted(records)]
+
+
 def capture_result(store, task, attempt, result):
     paths, patch, artifacts = [], b"", []
     validation_issue = None
@@ -1098,6 +1137,10 @@ def capture_result(store, task, attempt, result):
         exported = store.task_dir(task["id"]) / "reports" / (attempt["id"] + source.suffix)
         write(exported, source.read_bytes())
         artifacts.append(artifact(exported))
+    try:
+        artifacts.extend(collect_artifacts(store, task, attempt))
+    except (DelegateError, OSError, ValueError) as error:
+        validation_issue = f"产物收集失败：{error}"
     for index, generated in enumerate(result.get("generated") or [], 1):
         # Built-in image generation inside a code task: keep a controller-owned copy for review
         # and note where the worker placed the image.
@@ -1176,7 +1219,7 @@ def finish(store, task, attempt, result, prepared=None):
               "diagnostic": validation_issue or result.get("diagnostic"), "verification": None,
               "baseline": attempt.get("base"), "paths": paths, "branch": attempt.get("branch"),
               "work": attempt.get("work"), "commit": attempt.get("checkpoint"),
-              "dependencies": attempt["revisions"], "artifacts": artifacts,
+              "dependencies": attempt["revisions"], "artifacts": artifacts, "lfs_missing": attempt.get("lfs_missing", []),
               "patch_sha256": hashlib.sha256(patch).hexdigest()}
     if attempt.get("capabilities"):
         # Tasks from before capability tiers keep their original report shape.
@@ -1190,6 +1233,10 @@ def finish(store, task, attempt, result, prepared=None):
     report_path = reports / "reports" / f"{revision}.md"
     summary = [f"# {task['id']} · {state}", "", f"实例 {attempt['instance']} · 模型 {attempt['model'] or '未知'}"]
     summary += ["", "变更文件"] + [f"- {path}" for path in paths]
+    if artifacts:
+        summary += ["", "产物"] + ["- " + item["path"] for item in artifacts]
+    if attempt.get("lfs_missing"):
+        summary += ["", "未物化的 LFS 文件"] + attempt["lfs_missing"]
     summary += ["", "子代理报告", "", json.dumps(report["reported"], ensure_ascii=False, indent=2)]
     if report["diagnostic"]:
         summary += ["", str(report["diagnostic"])]
@@ -1499,7 +1546,9 @@ def verify_report(store, task, report):
         workspace.init_repo(repo, literal=not task["baseline"]["git"])
         workspace.import_commit(repo, Path(attempt["repo"]), report["commit"])
         workspace.git(repo, "worktree", "add", "--quiet", "--detach", str(work), report["commit"])
-        if not task["baseline"]["git"]:
+        if task["baseline"]["git"]:
+            workspace.materialize_lfs(repo, work, Path(task["baseline"]["root"]), report["commit"])
+        else:
             (work / ".git").unlink()
         home, tmp = directory / "home", directory / "tmp"
         for path in (home, tmp):
@@ -1839,7 +1888,7 @@ def reclaim(store, name):
     store.event(name, "auto_cleaned", state=task["state"], bytes=freed, paths=[str(path) for path in paths])
 
 
-def cleanup(store, name, confirmed, *, measure=True):
+def cleanup(store, name, confirmed, *, measure=True, artifacts=False):
     with lock(store.root / "locks" / ("task-" + name), blocking=False):
         task = store.get("tasks", name)
         refs = dependants(store.rows("tasks"), name)
@@ -1860,6 +1909,8 @@ def cleanup(store, name, confirmed, *, measure=True):
                     disposable = clip / session
                     if not clip.is_symlink() and disposable.resolve().is_relative_to(clip):
                         paths.append(disposable)
+        if artifacts:
+            paths.append(store.task_dir(name) / "artifacts")
         paths = existing_directories(paths)
         journal_path = store.task_dir(name) / "apply.json"
         journal = read(journal_path) if journal_path.is_file() and task["state"] == "applied" else {}
@@ -1896,7 +1947,7 @@ def cleanup(store, name, confirmed, *, measure=True):
         return plan
 
 
-def cleanup_finished(store, *, states=(), older_than=None, confirmed=False):
+def cleanup_finished(store, *, states=(), older_than=None, confirmed=False, artifacts=False):
     """Preview, or with `confirmed` perform, the cleanup of every finished task that matches."""
     unknown = sorted(set(states) - FINISHED)
     if unknown:
@@ -1911,9 +1962,9 @@ def cleanup_finished(store, *, states=(), older_than=None, confirmed=False):
         if older_than is not None and (ended is None or now - ended < older_than):
             continue
         try:
-            plan = cleanup(store, task["id"], False, measure=not confirmed)
+            plan = cleanup(store, task["id"], False, measure=not confirmed, artifacts=artifacts)
             if plan["eligible"] and plan["paths"] and confirmed:
-                plan = cleanup(store, task["id"], True)
+                plan = cleanup(store, task["id"], True, artifacts=artifacts)
         except (DelegateError, OSError) as error:
             skipped.append({"task": task["id"], "state": task["state"], "reason": str(error)})
             continue
@@ -2011,7 +2062,7 @@ def export_image(store, name, revision, output):
         if task["kind"] != "image" or task["state"] not in {"approved", "applied"} or task["approved"] != revision:
             raise DelegateError("请选择已审核的图像报告")
         report = review_report(store, task, revision)
-        asset, = report["artifacts"]
+        asset = report["artifacts"][0]
         source = Path(asset["path"])
         if artifact(source) != asset:
             raise DelegateError("图像产物校验失败")

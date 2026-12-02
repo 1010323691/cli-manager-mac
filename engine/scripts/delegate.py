@@ -93,6 +93,13 @@ def submit(store, a):
                              "confirm_full": a.confirm_full}}
     if a.heavy_policy != "enforce":
         spec["heavy_policy"] = a.heavy_policy
+    config = store.root / "config.json"
+    patterns = a.artifact_dir if a.artifact_dir is not None else (ctl.read(config).get("artifact_dirs", []) if config.exists() else [])
+    if not isinstance(patterns, list) or any(not isinstance(p, str) or not Path(p).parts or Path(p).is_absolute()
+                                             or ".." in Path(p).parts for p in patterns):
+        raise DelegateError("artifact_dirs 需要工作树相对路径列表")
+    if patterns:
+        spec["artifact_dirs"] = patterns
     if a.keep_open:
         if a.kind != "review":
             raise DelegateError("--keep-open 只用于 --kind review")
@@ -176,7 +183,7 @@ def image_sheet(store, a):
         if task["kind"] != "image" or task["state"] not in {"approved", "applied"}:
             raise DelegateError(f"图像任务尚未批准：{name}")
         report = ctl.review_report(store, task, task["approved"])
-        asset, = report["artifacts"]
+        asset = report["artifacts"][0]
         location = Path(asset["path"])
         if ctl.artifact(location) != asset:
             raise DelegateError(f"产物摘要不匹配：{name}")
@@ -266,6 +273,7 @@ def parse(argv=None):
     add.add_argument("--write-dir", type=absolute, action="append", default=[], help="追加可写目录（绝对路径），可重复")
     add.add_argument("--image", choices=("on", "off"), help="Codex 自带生图，默认 on；sandbox 档关闭")
     add.add_argument("--confirm-full", action="store_true")
+    add.add_argument("--artifact-dir", action="append", help="保留匹配的工作树相对目录，可重复")
     add.add_argument("--keep-open", action="store_true",
                      help="只读审查正常结束后停在 review，便于在原会话追问；结论由 task review approve 确认")
     add.add_argument("--verify")
@@ -312,6 +320,7 @@ def parse(argv=None):
         modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode)
     clean = tasks.add_parser("cleanup")
     clean.add_argument("id", nargs="?", type=identifier)
+    clean.add_argument("--artifacts", action="store_true", help="同时清理收集的产物目录")
     clean.add_argument("--all-finished", action="store_true", help="所有已结束（applied、cancelled、closed、discarded）的任务")
     clean.add_argument("--state", action="append", default=[], help="配合 --all-finished：只处理这些结束状态，可重复")
     clean.add_argument("--older-than", type=duration, help="配合 --all-finished：只处理结束时间早于此时长的任务，如 7d、12h")
@@ -424,10 +433,10 @@ def run(store, a):
         if a.all_finished == bool(a.id):
             raise DelegateError("请给出任务 ID，或用 --all-finished 处理全部已结束任务")
         if a.all_finished:
-            return ctl.cleanup_finished(store, states=a.state, older_than=a.older_than, confirmed=a.confirm)
+            return ctl.cleanup_finished(store, states=a.state, older_than=a.older_than, confirmed=a.confirm, artifacts=a.artifacts)
         if a.state or a.older_than is not None:
             raise DelegateError("--state 和 --older-than 只配合 --all-finished 使用")
-        return ctl.cleanup(store, a.id, a.confirm)
+        return ctl.cleanup(store, a.id, a.confirm, artifacts=a.artifacts)
     if action == "export":
         return ctl.export_image(store, a.id, a.revision, a.output)
     raise DelegateError("未知命令")
